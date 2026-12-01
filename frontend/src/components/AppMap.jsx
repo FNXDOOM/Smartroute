@@ -1,5 +1,5 @@
 // Shared MapLibre map for all views.
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useAuth } from '@clerk/clerk-react'
 import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
@@ -7,11 +7,13 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { headingDelta, telemetryPath, vehicleKind, vehicleSvg } from './vehicleTracking'
 import { animatePassengerFix, lineFeatureData } from '../map/passengerMotion.js'
+import { canCreateMapContext } from '../map/webgl.js'
 
 setWorkerUrl(workerUrl)
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '')
 const STADIA_STYLE_URL = `${API_BASE_URL}/maps/stadia/style.json`
+const RasterRideMap = lazy(() => import('./RasterRideMap'))
 
 function applyDarkMapTheme(map) {
   const layers = map.getStyle()?.layers || []
@@ -300,6 +302,7 @@ export default function AppMap({
 }) {
   const { getToken } = useAuth()
   const [mapError, setMapError] = useState('')
+  const [useRasterMap, setUseRasterMap] = useState(false)
   const [followPaused, setFollowPaused] = useState(false)
   const containerRef = useRef(null)
   const mapRef = useRef(null)
@@ -319,7 +322,7 @@ export default function AppMap({
   })
 
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return undefined
+    if (useRasterMap || !containerRef.current || mapRef.current) return undefined
     let cancelled = false
     let map = null
     let resizeObserver = null
@@ -350,9 +353,13 @@ export default function AppMap({
       // React may unmount or remount during the token await (StrictMode), so the ref is only safe with the live-element check below.
       const container = containerRef.current
       if (cancelled || !container || !(container instanceof HTMLElement)) return
+      if (!canCreateMapContext()) {
+        setUseRasterMap(true)
+        return
+      }
 
       try {
-        map = new maplibregl.Map({
+        const candidate = new maplibregl.Map({
           container,
           style: STADIA_STYLE_URL,
           center: [initialCenter.current[1], initialCenter.current[0]],
@@ -369,6 +376,13 @@ export default function AppMap({
             return { url: requestUrl }
           },
         })
+        // MapLibre 6 can return early without throwing if context creation fails.
+        // Its resize() and remove() both assume the painter exists.
+        if (!candidate.painter) {
+          setUseRasterMap(true)
+          return
+        }
+        map = candidate
       } catch (error) {
         if (!cancelled) {
           setMapError(error instanceof Error && error.message
@@ -437,7 +451,7 @@ export default function AppMap({
     }
     // Map init runs once; the effects below handle prop changes, so they must not re-create the map.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [getToken])
+  }, [getToken, useRasterMap])
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -507,7 +521,26 @@ export default function AppMap({
 
   const cssHeight = typeof height === 'number' ? `${height}px` : height
   return (
-    <div ref={containerRef} style={{ width: '100%', minWidth: 0, height: cssHeight, minHeight: 0, position: 'relative', borderRadius: 'inherit', overflow: 'hidden', ...style }}>
+    <div style={{ width: '100%', minWidth: 0, height: cssHeight, minHeight: 0, position: 'relative', borderRadius: 'inherit', overflow: 'hidden', isolation: 'isolate', ...style }}>
+      {useRasterMap ? (
+        <Suspense fallback={<div className="absolute inset-0 bg-muted" role="status">Loading 2D map…</div>}>
+          <RasterRideMap
+            apiBaseUrl={API_BASE_URL}
+            getToken={getToken}
+            center={center}
+            zoom={zoom}
+            pickup={pickup}
+            destination={destination}
+            routeGeometry={routeGeometry}
+            waypoints={waypoints}
+            walkingPaths={walkingPaths}
+            heatCells={heatCells}
+            vehicles={vehicles}
+            followCamera={followCamera}
+            onMapClick={onMapClick}
+          />
+        </Suspense>
+      ) : <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} />}
       <style>{`
         .sr-drop { animation: sr-drop-in .45s cubic-bezier(.34,1.56,.64,1) both; }
         @keyframes sr-drop-in { 0% { transform: scale(0) translateY(-10px); opacity: 0 } 60% { transform: scale(1.15) translateY(0); opacity: 1 } 100% { transform: scale(1) } }
