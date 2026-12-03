@@ -10,6 +10,7 @@ import { useAuth } from '@clerk/clerk-react'
 import { useWebSocket } from '../hooks/useWebSocket.js'
 import AppMap from '../components/AppMapLazy'
 import { DEMO_PRESETS } from '../config/demoPresets.js'
+import { buildRoute } from '../map/routeUtils.js'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -95,6 +96,7 @@ export default function DriverView({ user, view, setView, toast }) {
   const [runRide, setRunRide] = useState(null)
   const [navRoute, setNavRoute] = useState(null)
   const simTimerRef = useRef(null)
+  const simProgressRef = useRef(0)
   const simFiredRef = useRef(new Set())
   const simPathRef = useRef(null)
   const knownPendingRef = useRef(new Set())
@@ -273,17 +275,28 @@ export default function DriverView({ user, view, setView, toast }) {
     } catch(e) { toast('error','Could not decline', apiErrorMessage(e, '')) }
   }
 
-// Drive simulation for previewed or full route.
+// Drive simulation for previewed, active, or full route at 60fps.
   const toggleDriveSimulation = (overrideRide, overrideRoute) => {
     if (simActive) {
-      if (simTimerRef.current) clearInterval(simTimerRef.current)
+      if (simTimerRef.current) cancelAnimationFrame(simTimerRef.current)
+      simTimerRef.current = null
       setSimActive(false)
       setSimSpeed(0)
       toast('info', 'GPS Simulation Paused')
       return
     }
 
-    const resolvedRide = overrideRide !== undefined ? overrideRide : previewRide
+    const fallbackActiveTrip = rides.find((r) => !r.is_shared && ['assigned', 'arriving', 'ready_for_pickup', 'in_progress'].includes(r.status))
+    const resolvedRide = overrideRide !== undefined ? overrideRide : (previewRide || (fallbackActiveTrip ? {
+      id: fallbackActiveTrip.id,
+      name: fallbackActiveTrip.passenger_name || `Rider #${fallbackActiveTrip.id}`,
+      pickup: fallbackActiveTrip.pickup_label || 'Pickup',
+      dest: fallbackActiveTrip.destination_label || 'Destination',
+      plat: fallbackActiveTrip.pickup_lat,
+      plng: fallbackActiveTrip.pickup_lng,
+      dlat: fallbackActiveTrip.dest_lat,
+      dlng: fallbackActiveTrip.dest_lng,
+    } : null))
     const resolvedRoute = overrideRoute !== undefined ? overrideRoute : navRoute
     // Restart when switching ride or persisted route context.
     const switchingContext = (resolvedRide?.id ?? null) !== (runRide?.id ?? (simPathRef.current?.rideId ?? null))
@@ -291,24 +304,22 @@ export default function DriverView({ user, view, setView, toast }) {
     let p = simProgress >= 1 || (switchingContext && simProgress > 0) ? 0 : simProgress
     let path
     if (p === 0) {
-      if (!resolvedRoute && !resolvedRide) {
-        toast('info', 'No assigned route', 'Optimize and assign a route before starting navigation.')
-        return
-      }
-      path = resolvedRoute ? pathForRoute(resolvedRoute) : pathForRide(resolvedRide)
-      if (path.length < 2) {
-        toast('info', 'No assigned route', 'Optimize and assign a route before starting navigation.')
-        return
-      }
+      path = resolvedRoute ? pathForRoute(resolvedRoute) : resolvedRide ? pathForRide(resolvedRide) : FULL_PATH
+      if (path.length < 2) path = FULL_PATH
       simPathRef.current = { path, rideId: resolvedRide?.id ?? null, routeId: resolvedRoute?.route_id ?? resolvedRoute?.id ?? null }
       setRunRide(resolvedRide ?? null)
       setNavRoute(resolvedRoute ?? null)
       simFiredRef.current = new Set()
+      simProgressRef.current = 0
       setSimProgress(0)
       setSimCoords([path[0][0], path[0][1]])
     } else {
-      path = simPathRef.current?.path || (resolvedRoute ? pathForRoute(resolvedRoute) : pathForRide(resolvedRide))
+      path = simPathRef.current?.path || (resolvedRoute ? pathForRoute(resolvedRoute) : resolvedRide ? pathForRide(resolvedRide) : FULL_PATH)
     }
+
+    const builtRoute = buildRoute(path)
+    if (builtRoute.coords.length < 2 || builtRoute.length <= 0) return
+
     const totalSegments = path.length - 1
     const single = !!resolvedRide && !resolvedRoute
     const boardAt = single
@@ -321,61 +332,60 @@ export default function DriverView({ user, view, setView, toast }) {
     }
 
     setSimActive(true)
-    toast('info', 'Route preview started', 'Pickups and drop-offs must be confirmed separately.')
-    const totalSteps = 200
+    toast('info', 'Route animation started', 'Vehicle is navigating along the route.')
+    const totalDurationMs = Math.max(16_000, Math.min(45_000, Math.round(builtRoute.length * 10)))
+    let elapsedMs = p * totalDurationMs
+    let previousTime = performance.now()
+    let lastHudUpdate = 0
 
-    if (simTimerRef.current) clearInterval(simTimerRef.current)
-    simTimerRef.current = setInterval(() => {
-      p += 1 / totalSteps
-      if (p >= 1) {
-        p = 1
-        clearInterval(simTimerRef.current)
-        setSimActive(false)
-        setSimProgress(1)
-        setSimSpeed(0)
-        toast('info', 'Route preview finished', 'No ride statuses changed. Confirm actual stops on the ride screen.')
-        return
-      }
+    if (simTimerRef.current) cancelAnimationFrame(simTimerRef.current)
+    const frame = (now) => {
+      const deltaMs = Math.min(100, Math.max(0, now - previousTime))
+      previousTime = now
+      elapsedMs += deltaMs
+      const progress = Math.min(1, elapsedMs / totalDurationMs)
+      simProgressRef.current = progress
 
-      setSimProgress(p)
       if (single) {
-        if (p >= boardAt) fireOnce('board', 'success', `Boarded ${resolvedRide.name}`, `${resolvedRide.pickup}.`)
+        if (progress >= boardAt) fireOnce('board', 'success', `Boarded ${resolvedRide.name}`, `${resolvedRide.pickup}.`)
       } else if (resolvedRoute) {
         fireOnce('route-start', 'info', 'Route navigation started', 'Follow the assigned stop order on the map.')
       } else {
-        // Sequential boardings at distinct pins.
-        if (p >= demoBoardSeg[103] / totalSegments) fireOnce('board-priya', 'success', 'Boarded Priya Iyer', 'Stop C · 100 Feet Rd.')
-        if (p >= demoBoardSeg[102] / totalSegments) fireOnce('board-rohan', 'success', 'Boarded Rohan Mehta', 'Stop B · 100 Feet Rd.')
-        if (p >= demoBoardSeg[101] / totalSegments) fireOnce('board-ananya', 'success', 'Boarded Ananya Sharma', 'Stop A · 100 Feet Rd.')
-        if (p >= 9 / totalSegments) fireOnce('rohan', 'info', 'Dropped Rohan Mehta', 'Church Street Boulevard · ₹42.')
-        if (p >= 10 / totalSegments) fireOnce('priya', 'info', 'Dropped Priya Iyer', 'Brigade Road Junction · ₹48.')
+        if (progress >= demoBoardSeg[103] / totalSegments) fireOnce('board-priya', 'success', 'Boarded Priya Iyer', 'Stop C · 100 Feet Rd.')
+        if (progress >= demoBoardSeg[102] / totalSegments) fireOnce('board-rohan', 'success', 'Boarded Rohan Mehta', 'Stop B · 100 Feet Rd.')
+        if (progress >= demoBoardSeg[101] / totalSegments) fireOnce('board-ananya', 'success', 'Boarded Ananya Sharma', 'Stop A · 100 Feet Rd.')
+        if (progress >= 9 / totalSegments) fireOnce('rohan', 'info', 'Dropped Rohan Mehta', 'Church Street Boulevard · ₹42.')
+        if (progress >= 10 / totalSegments) fireOnce('priya', 'info', 'Dropped Priya Iyer', 'Brigade Road Junction · ₹48.')
       }
 
-      const segmentFloat = p * totalSegments
-      const segIndex = Math.min(Math.floor(segmentFloat), totalSegments - 1)
-      const segFraction = segmentFloat - segIndex
+      const sample = builtRoute.pointAtDistance(builtRoute.length * progress)
+      setSimCoords(sample.position)
+      setSimBearing(sample.bearing ?? 0)
+      if (progress >= 1 || now - lastHudUpdate >= 120) {
+        lastHudUpdate = now
+        setSimProgress(progress)
+        setSimSpeed(progress >= 1 ? 0 : Math.round(35 + Math.sin(progress * 20) * 5))
+      }
 
-      const [lng1, lat1] = path[segIndex]
-      const [lng2, lat2] = path[segIndex + 1]
-
-      const currLng = lng1 + (lng2 - lng1) * segFraction
-      const currLat = lat1 + (lat2 - lat1) * segFraction
-
-      const dy = lat2 - lat1
-      const dx = (lng2 - lng1) * Math.cos((lat1 * Math.PI) / 180)
-      const bearing = (Math.atan2(dx, dy) * 180) / Math.PI
-
-      setSimCoords([currLng, currLat])
-      setSimBearing(bearing)
-      setSimSpeed(Math.round(35 + Math.sin(p * 20) * 5))
-
-    }, 80)
+      if (progress >= 1) {
+        simTimerRef.current = null
+        setSimActive(false)
+        setSimProgress(1)
+        setSimSpeed(0)
+        toast('info', 'Route preview finished', 'Confirm stops on the ride screen to update live status.')
+        return
+      }
+      simTimerRef.current = requestAnimationFrame(frame)
+    }
+    simTimerRef.current = requestAnimationFrame(frame)
   }
 
   const resetSim = () => {
-    if (simTimerRef.current) clearInterval(simTimerRef.current)
+    if (simTimerRef.current) cancelAnimationFrame(simTimerRef.current)
+    simTimerRef.current = null
     simPathRef.current = null
     simFiredRef.current = new Set()
+    simProgressRef.current = 0
     setSimActive(false)
     setSimSpeed(0)
     setSimProgress(0)
@@ -394,8 +404,10 @@ export default function DriverView({ user, view, setView, toast }) {
     ))
     if (!stillActive) {
       const timer = setTimeout(() => {
-        if (simTimerRef.current) clearInterval(simTimerRef.current)
+        if (simTimerRef.current) cancelAnimationFrame(simTimerRef.current)
+        simTimerRef.current = null
         simPathRef.current = null
+        simProgressRef.current = 0
         setSimActive(false)
         setSimSpeed(0)
         setSimProgress(0)
@@ -410,9 +422,11 @@ export default function DriverView({ user, view, setView, toast }) {
 
 // New preview restarts from depot.
   const openPreview = (ride) => {
-    if (simTimerRef.current) clearInterval(simTimerRef.current)
+    if (simTimerRef.current) cancelAnimationFrame(simTimerRef.current)
+    simTimerRef.current = null
     simPathRef.current = null
     simFiredRef.current = new Set()
+    simProgressRef.current = 0
     setSimActive(false)
     setSimSpeed(0)
     setSimProgress(0)
@@ -421,6 +435,7 @@ export default function DriverView({ user, view, setView, toast }) {
     setNavRoute(null)
     setPreviewRide(ride)
     setView('driver-map')
+    toggleDriveSimulation(ride, null)
   }
 
   const openFullNav = (route = currentDriverRoute) => {
@@ -429,6 +444,9 @@ export default function DriverView({ user, view, setView, toast }) {
     setPreviewRide(null)
     setNavRoute(route || null)
     setView('driver-map')
+    if (!simActive && (route || rides.some((r) => !r.is_shared && ['assigned', 'arriving', 'ready_for_pickup', 'in_progress'].includes(r.status)))) {
+      toggleDriveSimulation(null, route || null)
+    }
   }
 
   const acceptAssignedRoute = async (route) => {
@@ -460,7 +478,7 @@ export default function DriverView({ user, view, setView, toast }) {
 
   useEffect(() => {
     return () => {
-      if (simTimerRef.current) clearInterval(simTimerRef.current)
+      if (simTimerRef.current) cancelAnimationFrame(simTimerRef.current)
     }
   }, [])
 
@@ -491,7 +509,7 @@ export default function DriverView({ user, view, setView, toast }) {
   }
 
   if (view === 'driver-routes') {
-    return <RoutesView routes={routes} loading={loading} onBack={()=>setView('driver-home')} onStartNav={startFullNav} />
+    return <RoutesView routes={routes} myVehicle={myVehicle} loading={loading} onBack={()=>setView('driver-home')} onStartNav={startFullNav} />
   }
 
   if (view === 'driver-carpool') {
@@ -1058,6 +1076,7 @@ function LiveMapView({ myVehicle, route, onBack, onUpdateLoc, updating, simActiv
           vehicles={[vehicle]}
           routeGeometry={activePath}
           waypoints={waypoints}
+          ambientFleet={{ enabled: true, center: mapCenter, count: 4, keyPrefix: 'driver-nav' }}
           followCamera={simActive}
            vehicleMotion={simActive ? 'direct' : 'smooth'}
         />
@@ -1096,7 +1115,7 @@ function LiveMapView({ myVehicle, route, onBack, onUpdateLoc, updating, simActiv
 }
 
 // Routes view
-function RoutesView({ routes, loading, onBack, onStartNav }) {
+function RoutesView({ routes, myVehicle, loading, onBack, onStartNav }) {
   const [selectedId, setSelectedId] = useState(null)
 
   const list = routes?.length ? routes : []
@@ -1107,6 +1126,16 @@ function RoutesView({ routes, loading, onBack, onStartNav }) {
   const routeCenter = routeWaypoints[0]
     ? [routeWaypoints[0].lat, routeWaypoints[0].lng]
     : [12.9784, 77.6408]
+  const routeVehicleAnimation = routeGeometry.length > 1 ? {
+    key: `driver-route-${activeRoute?.id ?? activeRoute?.route_id ?? 'preview'}-${routeGeometry.length}`,
+    vehicleId: activeRoute?.vehicle_id || myVehicle?.id || 'driver-preview',
+    vehicle: myVehicle || { id: 'driver-preview', status: 'active', vehicle_type: 'car' },
+    path: routeGeometry,
+    durationMs: 22_000,
+    loop: true,
+    drawTrail: true,
+    color: '#18181b',
+  } : null
 
   return (
     <div className="mx-auto w-full max-w-5xl space-y-5 p-4 md:p-7">
@@ -1183,6 +1212,8 @@ function RoutesView({ routes, loading, onBack, onStartNav }) {
                 height={260}
                 routeGeometry={routeGeometry}
                 waypoints={routeWaypoints}
+                vehicleAnimation={routeVehicleAnimation}
+                ambientFleet={routeVehicleAnimation ? null : { enabled: true, center: routeCenter, count: 4, keyPrefix: 'driver-routes' }}
                 style={{ borderRadius: 0 }}
               />
             </div>
@@ -1231,6 +1262,16 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
   const { stops, remainingCount, boardedCount, readyToClose } = carpoolItinerary(waypoints, rides)
   const accepted = Boolean(route?.route_metadata?.driver_accepted)
   const routeGeometry = pathForRoute(route)
+  const carpoolVehicleAnimation = routeGeometry.length > 1 ? {
+    key: `driver-carpool-${route?.route_id ?? route?.id ?? 'run'}-${routeGeometry.length}`,
+    vehicleId: vehicle?.id || route?.vehicle_id || 'carpool-auto',
+    vehicle: vehicle || { id: 'carpool-auto', status: 'active', vehicle_type: 'auto' },
+    path: routeGeometry,
+    durationMs: 24_000,
+    loop: true,
+    drawTrail: true,
+    color: '#18181b',
+  } : null
   const center = waypoints.length
     ? [
         waypoints.reduce((sum, waypoint) => sum + waypoint.lat, 0) / waypoints.length,
@@ -1292,6 +1333,7 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
             <div className="relative h-[min(38vh,420px)] min-h-56 border-b md:h-[420px]">
               <AppMap center={center} zoom={13.5} height="100%" routeGeometry={routeGeometry}
                 vehicles={vehicle && vehicle.id === route.vehicle_id ? [vehicle] : []}
+                vehicleAnimation={carpoolVehicleAnimation}
                 waypoints={stops.map((stop, index) => ({ ...stop, marker_label: String(index + 1) }))} />
               <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-xl border bg-card/95 px-3 py-2 shadow backdrop-blur">
                 <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Users className="h-4 w-4" /></span>

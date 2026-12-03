@@ -429,6 +429,11 @@ function VehiclesPanel({ setView, toast }) {
     }
   }
 
+  const locatedVehicles = vehicles.filter((v) => v.status !== 'offline' && Number.isFinite(v.lat) && Number.isFinite(v.lng))
+  const fleetCenter = locatedVehicles.length
+    ? [locatedVehicles[0].lat, locatedVehicles[0].lng]
+    : [12.9784, 77.6408]
+
   return (
     <div className="mx-auto w-full max-w-5xl space-y-4 p-4 md:p-7">
       <PageHeader
@@ -441,6 +446,26 @@ function VehiclesPanel({ setView, toast }) {
           </Button>
         }
       />
+
+      {!loading && (
+        <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
+          <AppMap
+            center={fleetCenter}
+            zoom={12.5}
+            height={260}
+            vehicles={vehicles.filter((v) => v.status !== 'offline')}
+            ambientFleet={{
+              enabled: true,
+              center: fleetCenter,
+              vehicles,
+              count: Math.max(6, vehicles.length),
+              fillToCount: vehicles.length === 0,
+              keyPrefix: 'admin-fleet',
+            }}
+            style={{ borderRadius: 0 }}
+          />
+        </div>
+      )}
 
       {pendingCount > 0 && (
         <Card className="border-black bg-[#F6F6F6] dark:border-white dark:bg-[#1F1F1F]">
@@ -687,6 +712,7 @@ function ClusterPanel({ setView, toast }) {
                               zoom={13}
                               height={220}
                               waypoints={selectedStops}
+                              ambientFleet={{ enabled: true, center: [selectedStops[0].lat, selectedStops[0].lng], count: 4, keyPrefix: `admin-cluster-${run.id}` }}
                               style={{ borderRadius: 0 }}
                             />
                           </div>
@@ -836,12 +862,34 @@ function RoutesPanel({ setView, toast }) {
                       <span className="mob-data"><strong className="text-foreground">{r.waypoints?.length || 0}</strong> stops</span>
                     </div>
                   </button>
-                  {open && (
+                  {open && (() => {
+                    const routePath = r.geometry?.length > 1
+                      ? r.geometry
+                      : (r.waypoints || []).filter((wp) => wp?.lat != null && wp?.lng != null).map((wp) => [wp.lng, wp.lat])
+                    const routeAnim = routePath.length > 1 ? {
+                      key: `admin-route-${id}-${routePath.length}`,
+                      vehicleId: r.vehicle_id || `route-${id}`,
+                      vehicle: { id: r.vehicle_id || `route-${id}`, status: 'active', vehicle_type: 'car' },
+                      path: routePath,
+                      durationMs: 20_000,
+                      loop: true,
+                      drawTrail: true,
+                      color: '#18181b',
+                    } : null
+                    return (
                     <CardContent className="space-y-2 pt-0" onClick={(e) => e.stopPropagation()}>
                       {r.waypoints?.length > 0 && (
                         <>
                           <div className="overflow-hidden rounded-lg border">
-                            <AppMap center={[r.waypoints[0].lat, r.waypoints[0].lng]} zoom={13} height={260} waypoints={r.waypoints} style={{ borderRadius: 0 }} />
+                            <AppMap
+                              center={[r.waypoints[0].lat, r.waypoints[0].lng]}
+                              zoom={13}
+                              height={260}
+                              waypoints={r.waypoints}
+                              routeGeometry={routePath}
+                              vehicleAnimation={routeAnim}
+                              style={{ borderRadius: 0 }}
+                            />
                           </div>
                           <MapLegend
                             items={[
@@ -863,7 +911,8 @@ function RoutesPanel({ setView, toast }) {
                         ))}
                       </ol>
                     </CardContent>
-                  )}
+                    )
+                  })()}
                 </Card>
               )
             })
@@ -1212,6 +1261,12 @@ function HeatmapPanel({ setView, toast }) {
             zoom={12}
             height="100%"
             heatCells={cells}
+            ambientFleet={{
+              enabled: true,
+              center: [(Number(box.minLat) + Number(box.maxLat)) / 2, (Number(box.minLng) + Number(box.maxLng)) / 2],
+              count: 6,
+              keyPrefix: 'admin-heatmap',
+            }}
             style={{ borderRadius: 0 }}
           />
           <div className="absolute bottom-3 left-3 z-10 rounded-lg border border-border/80 bg-card/95 px-3 py-2 shadow-md backdrop-blur">

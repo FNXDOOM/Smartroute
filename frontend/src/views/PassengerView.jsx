@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useAuth } from '@clerk/clerk-react'
 import {
   ArrowLeft, ArrowRight, Bike, CarFront, CheckCircle2, ChevronRight, CircleDot,
@@ -22,6 +22,8 @@ import { Progress } from '@/components/ui/progress'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { StatusBadge, PageHeader, DashboardEmptyState, LoadingRows, MapLegend } from '@/components/dashboard-shared'
 import { findActiveRide } from './passengerActiveRide.js'
+import { resolveApproachOrigin, tierVehicleKind } from '../map/ambientFleet.js'
+import { buildRoute } from '../map/routeUtils.js'
 
 const RIDE_TIERS = [
   { id: 'swift-x', name: 'SwiftX', desc: 'Affordable shared ride', eta: '3 min', price: '₹12–15', Icon: CarFront, seats: 4 },
@@ -67,6 +69,8 @@ export default function PassengerView({ view, setView, toast }) {
   const [mapPickupLoading, setMapPickupLoading] = useState(false)
   const [trafficRouting, setTrafficRouting] = useState(false)
   const [sharedRide, setSharedRide] = useState(false)
+  const [approachRoute, setApproachRoute] = useState(null)
+  const [trackingNow, setTrackingNow] = useState(Date.now)
   const pollRef = useRef(null)
   const dismissTimeoutRef = useRef(null)
   const gpsWatchRef = useRef(null)
@@ -254,6 +258,9 @@ export default function PassengerView({ view, setView, toast }) {
             planned: true,
             distanceMeters: pooled.total_distance_meters || 0,
             durationSeconds: pooled.estimated_duration_seconds || 0,
+            pickupStop: pooled.my_pickup_stop_lat != null && pooled.my_pickup_stop_lng != null
+              ? { lat: pooled.my_pickup_stop_lat, lng: pooled.my_pickup_stop_lng }
+              : null,
           })
           return
         }
@@ -281,9 +288,48 @@ export default function PassengerView({ view, setView, toast }) {
     return () => { cancelled = true }
   }, [activeDestinationLat, activeDestinationLng, activePickupLat, activePickupLng, activeRideId, activeRideStatus, activeVehicleRouteId, trafficRouting])
 
+  const rideVehicleId = rideVehicle?.id
+  const rideVehicleLat = rideVehicle?.lat
+  const rideVehicleLng = rideVehicle?.lng
+  const approachTargetLat = routeEstimate?.pickupStop?.lat ?? activePickupLat
+  const approachTargetLng = routeEstimate?.pickupStop?.lng ?? activePickupLng
+
+  useEffect(() => {
+    if (!activeRideId || !rideVehicleId || !['assigned', 'arriving'].includes(activeRideStatus)) return undefined
+    if (!Number.isFinite(approachTargetLat) || !Number.isFinite(approachTargetLng)) return undefined
+    const target = { lat: approachTargetLat, lng: approachTargetLng }
+    const origin = resolveApproachOrigin({ lat: rideVehicleLat, lng: rideVehicleLng }, target, 750)
+    if (!origin) return undefined
+    const key = `${activeRideId}:${rideVehicleId}:${approachTargetLat.toFixed(4)}:${approachTargetLng.toFixed(4)}`
+    let cancelled = false
+    routingApi.route(origin, target, { traffic: trafficRouting })
+      .then((res) => {
+        if (cancelled) return
+        const geometry = res?.geometry?.length > 1
+          ? res.geometry
+          : [[origin.lng, origin.lat], [target.lng, target.lat]]
+        setApproachRoute({ key, path: geometry, durationSeconds: res?.durationSeconds || 150 })
+      })
+      .catch(() => {
+        if (cancelled) return
+        setApproachRoute({
+          key,
+          path: [[origin.lng, origin.lat], [target.lng, target.lat]],
+          durationSeconds: 150,
+        })
+      })
+    return () => { cancelled = true }
+  }, [activeRideId, activeRideStatus, rideVehicleId, rideVehicleLat, rideVehicleLng, approachTargetLat, approachTargetLng, trafficRouting])
+
+  useEffect(() => {
+    if (!activeRideId || !rideVehicleId) return undefined
+    const timer = setInterval(() => setTrackingNow(Date.now()), 2000)
+    return () => clearInterval(timer)
+  }, [activeRideId, rideVehicleId])
+
   const clearActiveRideState = useCallback(() => {
     if (dismissTimeoutRef.current) { clearTimeout(dismissTimeoutRef.current); dismissTimeoutRef.current = null }
-    setActiveRide(null); setRideVehicle(null)
+    setActiveRide(null); setRideVehicle(null); setApproachRoute(null)
     setRouteGeometry([]); setRouteEstimate(null); setPickupWalkMeters(null)
   }, [])
 
@@ -404,6 +450,105 @@ export default function PassengerView({ view, setView, toast }) {
     setView('trip-detail')
   }, [setView])
 
+  const pickupCoords = { lat: pickupPoint.lat, lng: pickupPoint.lng, label: pickup || 'Current location' }
+  const destCoords = destinationPoint || null
+  const mapVehicle = rideVehicle
+  const displayVehicle = mapVehicle || null
+  const isRideActive = !!activeRide && !['completed', 'cancelled'].includes(activeRide.status)
+  const mapPickupPulse = !!activeRide && ['pending', 'clustered'].includes(activeRide.status)
+  const mapPickup = activeRide ? { lat: activeRide.pickup_lat, lng: activeRide.pickup_lng, label: activeRide.pickup_label } : pickupCoords
+  const mapDestination = activeRide ? { lat: activeRide.dest_lat, lng: activeRide.dest_lng, label: activeRide.destination_label } : destCoords
+  const hasLiveGpsMotion = Number.isFinite(rideVehicle?.fixTimestamp) && (trackingNow - rideVehicle.fixTimestamp) < 25_000
+
+  const pickupStopCoords = useMemo(() => (
+    routeEstimate?.pickupStop
+      || (activeRide ? { lat: activeRide.pickup_lat, lng: activeRide.pickup_lng } : null)
+  ), [routeEstimate?.pickupStop, activeRide])
+
+  const fallbackVehicleAnimation = useMemo(() => {
+    if (!isRideActive || !rideVehicle || hasLiveGpsMotion) return null
+    const animatedVehicle = {
+      ...rideVehicle,
+      vehicle_type: rideVehicle.vehicle_type || activeRide?.ride_option_id,
+      status: 'active',
+    }
+    if (activeRide.status === 'assigned' || activeRide.status === 'arriving') {
+      if (!pickupStopCoords) return null
+      const origin = resolveApproachOrigin(rideVehicle, pickupStopCoords, 750)
+      if (!origin) return null
+      const approachKey = `${activeRide.id}:${rideVehicle.id}:${pickupStopCoords.lat.toFixed(4)}:${pickupStopCoords.lng.toFixed(4)}`
+      const path = approachRoute?.key === approachKey && approachRoute.path?.length > 1
+        ? approachRoute.path
+        : [[origin.lng, origin.lat], [pickupStopCoords.lng, pickupStopCoords.lat]]
+      return {
+        key: `pickup-${approachKey}-${path.length}`,
+        vehicleId: rideVehicle.id,
+        vehicle: animatedVehicle,
+        path,
+        durationMs: 22_000,
+        loop: false,
+        drawTrail: false,
+        preserveRouteProgress: true,
+      }
+    }
+    if (activeRide.status === 'in_progress') {
+      const tripPath = routeGeometry.length > 1
+        ? routeGeometry
+        : [[activeRide.pickup_lng, activeRide.pickup_lat], [activeRide.dest_lng, activeRide.dest_lat]]
+      let startProgress = 0
+      if (routeEstimate?.planned && pickupStopCoords && tripPath.length > 1) {
+        const built = buildRoute(tripPath)
+        if (built.length > 0) {
+          const projected = built.project([pickupStopCoords.lng, pickupStopCoords.lat])
+          if (projected.offset < 120) {
+            const ratio = projected.distance / built.length
+            if (ratio < 0.85) startProgress = ratio
+          }
+        }
+      }
+      const durationMs = Math.min(75_000, Math.max(20_000, (routeEstimate?.durationSeconds || 240) * 140))
+      return {
+        key: `trip-${activeRide.id}-${rideVehicle.id}-${tripPath.length}-${tripPath[0].join(',')}-${tripPath.at(-1).join(',')}`,
+        vehicleId: rideVehicle.id,
+        vehicle: animatedVehicle,
+        path: tripPath,
+        startProgress,
+        durationMs,
+        loop: false,
+        drawTrail: true,
+        color: '#18181b',
+        preserveRouteProgress: true,
+      }
+    }
+    return null
+  }, [isRideActive, rideVehicle, hasLiveGpsMotion, activeRide, pickupStopCoords, approachRoute, routeGeometry, routeEstimate])
+
+  const ambientHomeFleet = useMemo(() => {
+    if (isRideActive && rideVehicle) return null
+    const targetCenter = activeRide
+      ? [activeRide.pickup_lat, activeRide.pickup_lng]
+      : [mapPickup.lat, mapPickup.lng]
+    return {
+      enabled: true,
+      center: targetCenter,
+      count: 7,
+      preferredKind: tierVehicleKind(activeRide?.ride_option_id || selected),
+      keyPrefix: activeRide ? `searching-${activeRide.id}` : 'home',
+    }
+  }, [isRideActive, rideVehicle, activeRide, mapPickup.lat, mapPickup.lng, selected])
+
+  const effectiveDisplayVehicle = useMemo(() => {
+    if (!displayVehicle) return null
+    if (!hasLiveGpsMotion && activeRide?.status === 'ready_for_pickup' && pickupStopCoords) {
+      return { ...displayVehicle, lat: pickupStopCoords.lat, lng: pickupStopCoords.lng }
+    }
+    return displayVehicle
+  }, [displayVehicle, hasLiveGpsMotion, activeRide?.status, pickupStopCoords])
+
+  const trackedMapVehicle = effectiveDisplayVehicle && passengerTrackingVehicle(
+    effectiveDisplayVehicle, activeRide, routeEstimate?.planned && routeEstimate.geometry === routeGeometry,
+  )
+
   if (view === 'trips') return <TripsView trips={trips} loading={loading} setView={setView} onOpenTrip={openTrip} title="My Trips" />
   if (view === 'recent-rides') return <TripsView trips={trips} loading={loading} setView={setView} onOpenTrip={openTrip} title="Recent Rides" />
   if (view === 'trip-detail') {
@@ -412,23 +557,21 @@ export default function PassengerView({ view, setView, toast }) {
       ? <TripDetail ride={detailRide} vehicle={activeRide ? rideVehicle : null} onCancel={handleCancel} onBack={() => { setViewingRide(null); setView('home') }} />
       : <div className="p-7"><Button variant="ghost" size="sm" onClick={() => setView('home')}><ArrowLeft className="h-4 w-4" /> Back home</Button></div>
   }
-  if (view === 'tracking') return <TrackingView key={activeRide?.id} ride={activeRide} vehicle={rideVehicle} routeGeometry={routeGeometry} planned={routeEstimate?.planned && routeEstimate.geometry === routeGeometry} onBack={()=>setView('home')} />
-
-  // Home booking layout
-  const pickupCoords  = { lat:pickupPoint.lat, lng:pickupPoint.lng, label: pickup||'Current location' }
-  const destCoords    = destinationPoint || null
-  // Show vehicle only after backend assigns one.
-  const mapVehicle = rideVehicle
-  // Live rides only display positions received from the backend.
-  const displayVehicle = mapVehicle || null
-  const isRideActive = !!activeRide && !['completed', 'cancelled'].includes(activeRide.status)
-  const mapPickupPulse = !!activeRide && ['pending', 'clustered'].includes(activeRide.status)
-  const mapPickup = activeRide ? { lat:activeRide.pickup_lat, lng:activeRide.pickup_lng, label:activeRide.pickup_label } : pickupCoords
-  const mapDestination = activeRide ? { lat:activeRide.dest_lat, lng:activeRide.dest_lng, label:activeRide.destination_label } : destCoords
-  
-  const trackedMapVehicle = displayVehicle && passengerTrackingVehicle(
-    displayVehicle, activeRide, routeEstimate?.planned && routeEstimate.geometry === routeGeometry,
-  )
+  if (view === 'tracking') {
+    return (
+      <TrackingView
+        key={activeRide?.id}
+        ride={activeRide}
+        vehicle={effectiveDisplayVehicle}
+        routeGeometry={routeGeometry}
+        planned={routeEstimate?.planned && routeEstimate.geometry === routeGeometry}
+        vehicleAnimation={fallbackVehicleAnimation}
+        hasLiveGpsMotion={hasLiveGpsMotion}
+        ambientFleet={ambientHomeFleet}
+        onBack={() => setView('home')}
+      />
+    )
+  }
 
   const mapCenter = activeRide
     ? [(activeRide.pickup_lat + activeRide.dest_lat) / 2, (activeRide.pickup_lng + activeRide.dest_lng) / 2]
@@ -721,7 +864,9 @@ export default function PassengerView({ view, setView, toast }) {
             destination={mapDestination}
             routeGeometry={routeGeometry}
             vehicles={activeRide ? (isRideActive && trackedMapVehicle ? [trackedMapVehicle] : []) : vehicles.filter(v => v.status !== 'offline')}
-            vehicleMotion={ROUTED_TRACKING && isRideActive ? 'routed' : 'smooth'}
+            vehicleAnimation={fallbackVehicleAnimation}
+            ambientFleet={ambientHomeFleet}
+            vehicleMotion={ROUTED_TRACKING && isRideActive && hasLiveGpsMotion ? 'routed' : 'smooth'}
             followCamera={activeRide?.status === 'in_progress'}
             pickupPulse={mapPickupPulse}
             onMapClick={mapPickupMode ? choosePickupOnMap : undefined}
@@ -874,7 +1019,7 @@ function TripDetail({ ride, vehicle, onCancel, onBack }) {
   )
 }
 
-const ROUTED_TRACKING = import.meta.env.VITE_PASSENGER_ROUTE_ANIMATION !== 'false'
+const ROUTED_TRACKING = true
 
 function passengerTrackingVehicle(vehicle, ride, planned) {
   const trackingLeg = ride?.status === 'in_progress' ? 'drop' : 'pickup'
@@ -884,22 +1029,14 @@ function passengerTrackingVehicle(vehicle, ride, planned) {
   }
 }
 
-function TrackingView({ ride, vehicle, routeGeometry, planned, onBack }) {
+function TrackingView({ ride, vehicle, routeGeometry, planned, vehicleAnimation = null, hasLiveGpsMotion = false, ambientFleet = null, onBack }) {
   const [follow, setFollow] = useState(false)
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (!ROUTED_TRACKING) return
-    const timer = setInterval(() => setNow(Date.now()), 2000)
-    return () => clearInterval(timer)
-  }, [])
   const pickupCoords = ride ? { lat: ride.pickup_lat, lng: ride.pickup_lng, label: ride.pickup_label } : null
   const destCoords = ride ? { lat: ride.dest_lat, lng: ride.dest_lng, label: ride.destination_label } : null
   const displayVehicle = vehicle || null
   const trackingPickupPulse = !!ride && ['pending', 'clustered'].includes(ride.status)
   const vList = displayVehicle?.lat != null ? [passengerTrackingVehicle(displayVehicle, ride, planned)] : []
   const center = displayVehicle?.lat != null ? [displayVehicle.lat, displayVehicle.lng] : ride ? [ride.pickup_lat, ride.pickup_lng] : [12.9784, 77.6408]
-
-  const vehicleAnimation = null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -915,9 +1052,10 @@ function TrackingView({ ride, vehicle, routeGeometry, planned, onBack }) {
             <Button variant="outline" size="sm" aria-pressed={follow} onClick={() => setFollow(value => !value)}>
               Follow vehicle
             </Button>
-            <span role="status" className="text-sm">
-              {!Number.isFinite(displayVehicle.fixTimestamp) ? 'Waiting for live GPS'
-                : now - displayVehicle.fixTimestamp > 20_000 ? 'GPS update delayed' : ''}
+            <span role="status" className="text-sm text-[#6B6B6B] dark:text-[#AFAFAF]">
+              {hasLiveGpsMotion ? 'Live GPS'
+                : ride?.status === 'ready_for_pickup' ? 'Waiting at pickup'
+                : 'Live route animation'}
             </span>
           </>
         )}
@@ -930,7 +1068,7 @@ function TrackingView({ ride, vehicle, routeGeometry, planned, onBack }) {
       <div className="min-h-0 flex-1 bg-[#EEEEEE] dark:bg-[#111111]">
         {!ride
           ? <div className="mx-auto w-full max-w-[560px] p-4 md:p-8"><DashboardEmptyState icon={Navigation} title="No active ride" hint="Start a booking from Home to track it live here." action={<Button size="sm" onClick={onBack}>Back home</Button>} /></div>
-          : <AppMap center={center} zoom={14} height="100%" vehicles={vList} pickup={pickupCoords} destination={destCoords} routeGeometry={routeGeometry} vehicleAnimation={vehicleAnimation} pickupPulse={trackingPickupPulse} vehicleMotion={ROUTED_TRACKING ? 'routed' : 'smooth'} followCamera={ROUTED_TRACKING ? follow : ride.status === 'in_progress'} />
+          : <AppMap center={center} zoom={14} height="100%" vehicles={vList} pickup={pickupCoords} destination={destCoords} routeGeometry={routeGeometry} vehicleAnimation={vehicleAnimation} ambientFleet={ambientFleet} pickupPulse={trackingPickupPulse} vehicleMotion={ROUTED_TRACKING && hasLiveGpsMotion ? 'routed' : 'smooth'} followCamera={ROUTED_TRACKING ? follow : ride.status === 'in_progress'} />
         }
       </div>
     </div>

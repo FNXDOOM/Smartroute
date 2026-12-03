@@ -1,12 +1,13 @@
 // Shared MapLibre map for all views.
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from '@clerk/clerk-react'
 import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { telemetryPath, vehicleKind, vehicleSvg } from './vehicleTracking'
-import { animatePassengerFix, lineFeatureData, smoothHeading } from '../map/passengerMotion.js'
+import { animatePassengerFix, lineFeatureData, smoothHeading, trailFeatures } from '../map/passengerMotion.js'
+import { resolveAnimations } from '../map/ambientFleet.js'
 import { buildRoute, haversine } from '../map/routeUtils.js'
 import { canCreateMapContext } from '../map/webgl.js'
 
@@ -103,41 +104,27 @@ function markerElement(label, type = 'pickup') {
   return el
 }
 
-function vehicleMarkerElement(vehicle) {
+function vehicleMarkerElement(vehicle = {}) {
   const el = document.createElement('div')
   // Keep root transform for MapLibre positioning.
   el.className = 'sr-vehicle-root'
-  el.style.cssText = `position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;`
+  el.style.cssText = 'position:relative;width:44px;height:58px;display:flex;align-items:center;justify-content:center;'
 
+  const isLive = vehicle?.status === 'active' || vehicle?.status === 'en_route'
   const aura = document.createElement('div')
-  aura.className = 'sr-vehicle-aura'
+  aura.className = isLive ? 'sr-vehicle-aura sr-vehicle-aura-active' : 'sr-vehicle-aura'
   aura.style.cssText = `
     position: absolute;
     inset: 4px;
     border-radius: 50%;
     background: #000000;
-    opacity: 0.12;
+    opacity: ${isLive ? 0.14 : 0.08};
     pointer-events: none;
   `
 
   const inner = document.createElement('div')
   inner.className = 'sr-vehicle-body sr-drop'
-  inner.style.cssText = `
-    position: relative;
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    background: #000000;
-    border: 2px solid #ffffff;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.32);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 16px;
-    z-index: 2;
-  `
-  inner.className = 'sr-vehicle-body'
-  inner.style.cssText = 'position:relative;width:42px;height:58px;filter:drop-shadow(0 3px 3px rgba(0,0,0,.35));'
+  inner.style.cssText = 'position:relative;width:42px;height:58px;filter:drop-shadow(0 3px 3px rgba(0,0,0,.35));z-index:2;'
   inner.innerHTML = vehicleSvg(vehicleKind(vehicle))
   el.setAttribute('aria-label', `${vehicleKind(vehicle)} location`)
 
@@ -184,9 +171,9 @@ function vehicleColor(status) {
 function cleanupMap(map, animationRef, routeAnimationRef, markersRef) {
   animationRef.current.forEach(frame => cancelAnimationFrame(frame))
   animationRef.current.clear()
-  if (routeAnimationRef.current) cancelAnimationFrame(routeAnimationRef.current)
-  routeAnimationRef.current = null
-  routeAnimationRef.animationKey = null
+  if (routeAnimationRef.current?.frameId) cancelAnimationFrame(routeAnimationRef.current.frameId)
+  routeAnimationRef.current?.entries?.clear()
+  routeAnimationRef.current = { frameId: null, entries: new Map() }
   if (map?.__smartRouteDraw?.frameId) cancelAnimationFrame(map.__smartRouteDraw.frameId)
   markersRef.current.forEach(marker => marker.remove())
   markersRef.current.clear()
@@ -298,6 +285,8 @@ export default function AppMap({
   onMapClick,
   style,
   vehicleAnimation = null,
+  vehicleAnimations = EMPTY_ARRAY,
+  ambientFleet = null,
   vehicleMotion = 'smooth',
   vehicleRenderMode = 'marker',
   mapLayerMarkers = false,
@@ -312,19 +301,61 @@ export default function AppMap({
   const mapRef = useRef(null)
   const markersRef = useRef(new Map())
   const animationRef = useRef(new Map())
-  const routeAnimationRef = useRef(null)
+  const routeAnimationRef = useRef({ frameId: null, entries: new Map() })
   const initialCenter = useRef(center)
   const initialZoom = useRef(zoom)
   const onMapClickRef = useRef(onMapClick)
   const fittedRouteRef = useRef(null)
-  const tracksRoute = vehicleMotion === 'routed' && vehicleRenderMode !== 'geojson'
-    && vehicles.some(vehicle => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng))
+  const [centerLat, centerLng] = center
+  const ambientIsBool = ambientFleet === true
+  const ambientEnabled = ambientIsBool ? true : ambientFleet?.enabled
+  const ambientLat = ambientFleet?.center?.[0]
+  const ambientLng = ambientFleet?.center?.[1]
+  const ambientCount = ambientFleet?.count
+  const ambientKind = ambientFleet?.preferredKind
+  const ambientVehicles = ambientFleet?.vehicles
+  const ambientFill = ambientFleet?.fillToCount
+  const ambientPrefix = ambientFleet?.keyPrefix
+  const resolvedAnimations = useMemo(() => resolveAnimations({
+    vehicleAnimation,
+    vehicleAnimations,
+    ambientFleet: ambientFleet
+      ? (ambientIsBool ? true : {
+          enabled: ambientEnabled,
+          center: ambientLat != null && ambientLng != null ? [ambientLat, ambientLng] : undefined,
+          count: ambientCount,
+          preferredKind: ambientKind,
+          vehicles: ambientVehicles,
+          fillToCount: ambientFill,
+          keyPrefix: ambientPrefix,
+        })
+      : null,
+    center: [centerLat, centerLng],
+  }), [
+    vehicleAnimation,
+    vehicleAnimations,
+    ambientFleet,
+    ambientIsBool,
+    ambientEnabled,
+    ambientLat,
+    ambientLng,
+    ambientCount,
+    ambientKind,
+    ambientVehicles,
+    ambientFill,
+    ambientPrefix,
+    centerLat,
+    centerLng,
+  ])
+  const tracksRoute = (vehicleMotion === 'routed' && vehicleRenderMode !== 'geojson'
+    && vehicles.some(vehicle => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng)))
+    || resolvedAnimations.some(item => item.drawTrail)
 
   useEffect(() => { onMapClickRef.current = onMapClick }, [onMapClick])
 
   const latestPropsRef = useRef(null)
   useEffect(() => {
-    latestPropsRef.current = { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera, tracksRoute }
+    latestPropsRef.current = { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, vehicles, resolvedAnimations, vehicleMotion, vehicleRenderMode, followCamera, tracksRoute }
   })
 
   useEffect(() => {
@@ -440,8 +471,8 @@ export default function AppMap({
         const snap = latestPropsRef.current
         map.__followCamera = snap.followCamera
         updateOverlays(map, snap)
-        syncMarkers(map, snap.vehicles, markersRef, animationRef, snap.vehicleAnimation, snap.vehicleMotion, snap.vehicleRenderMode)
-        animateVehicleAlongPath(map, snap.vehicleAnimation, markersRef, routeAnimationRef, animationRef)
+        syncMarkers(map, snap.vehicles, markersRef, animationRef, snap.resolvedAnimations, snap.vehicleMotion, snap.vehicleRenderMode)
+        syncAnimatedVehicles(map, snap.resolvedAnimations, markersRef, routeAnimationRef, animationRef)
       })
 
       mapRef.current = map
@@ -477,8 +508,8 @@ export default function AppMap({
             const snap = latestPropsRef.current
             if (!snap) return
             updateOverlays(current, snap)
-            syncMarkers(current, snap.vehicles, markersRef, animationRef, snap.vehicleAnimation, snap.vehicleMotion, snap.vehicleRenderMode)
-            animateVehicleAlongPath(current, snap.vehicleAnimation, markersRef, routeAnimationRef, animationRef)
+            syncMarkers(current, snap.vehicles, markersRef, animationRef, snap.resolvedAnimations, snap.vehicleMotion, snap.vehicleRenderMode)
+            syncAnimatedVehicles(current, snap.resolvedAnimations, markersRef, routeAnimationRef, animationRef)
           })
         } catch {
           // Keep the current style when reload fails.
@@ -489,7 +520,6 @@ export default function AppMap({
     return () => observer.disconnect()
   }, [])
 
-  const [centerLat, centerLng] = center
   useEffect(() => {
     const map = mapRef.current
     if (map && !tracksRoute && !followCamera && !map.__followPaused) {
@@ -509,10 +539,10 @@ export default function AppMap({
     if (!map?.getSource('vehicles')) return
     const startFollowing = followCamera && !map.__followCamera
     map.__followCamera = followCamera
-    syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, vehicleMotion, vehicleRenderMode)
+    syncMarkers(map, vehicles, markersRef, animationRef, resolvedAnimations, vehicleMotion, vehicleRenderMode)
     if (startFollowing && tracksRoute) {
       const leader = vehicles.find(vehicle => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng))
-      const marker = markersRef.current.get(`vehicle-${leader.id}`)
+      const marker = leader ? markersRef.current.get(`vehicle-${leader.id}`) : null
       if (marker) {
         map.__followPaused = false
         setFollowPaused(false)
@@ -523,8 +553,8 @@ export default function AppMap({
       const leader = vehicles.find(vehicle => vehicle.lat != null && vehicle.lng != null)
       if (leader) map.jumpTo({ center: [leader.lng, leader.lat] })
     }
-    animateVehicleAlongPath(map, vehicleAnimation, markersRef, routeAnimationRef, animationRef)
-  }, [vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera, routeGeometry, tracksRoute])
+    syncAnimatedVehicles(map, resolvedAnimations, markersRef, routeAnimationRef, animationRef)
+  }, [vehicles, resolvedAnimations, vehicleMotion, vehicleRenderMode, followCamera, routeGeometry, tracksRoute])
 
   useEffect(() => {
     const map = mapRef.current
@@ -553,6 +583,9 @@ export default function AppMap({
             walkingPaths={walkingPaths}
             heatCells={heatCells}
             vehicles={vehicles}
+            vehicleAnimation={vehicleAnimation}
+            vehicleAnimations={vehicleAnimations}
+            ambientFleet={ambientFleet}
             vehicleMotion={vehicleMotion}
             followCamera={followCamera}
             onMapClick={onMapClick}
@@ -566,6 +599,8 @@ export default function AppMap({
         .sr-pulse-1 { animation-delay:.66s }
         .sr-pulse-2 { animation-delay:1.3s }
         @keyframes sr-pulse { from { transform:scale(.4); opacity:.55 } to { transform:scale(2.8); opacity:0 } }
+        .sr-vehicle-aura-active { animation: sr-vehicle-aura-pulse 2.2s ease-out infinite; }
+        @keyframes sr-vehicle-aura-pulse { 0%, 100% { transform:scale(.9); opacity:.18 } 50% { transform:scale(1.35); opacity:.06 } }
         @keyframes pulse-glow { 0%, 100% { box-shadow: 0 0 15px rgba(22,163,74,0.4) } 50% { box-shadow: 0 0 25px rgba(22,163,74,0.7) } }
         @media (prefers-reduced-motion: reduce) { .sr-drop, .sr-pulse-ring { animation:none!important; } }
       `}</style>
@@ -732,7 +767,7 @@ function drawRoute(map, routeSource, coords) {
   map.__smartRouteDraw = { key: routeKey, frameId: requestAnimationFrame(drawFrame) }
 }
 
-function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, vehicleMotion = 'smooth', vehicleRenderMode = 'marker') {
+function syncMarkers(map, vehicles, markersRef, animationRef, resolvedAnimations = [], vehicleMotion = 'smooth', vehicleRenderMode = 'marker') {
   if (vehicleRenderMode === 'geojson') {
     const source = map.getSource('vehicles')
     source?.setData({
@@ -746,7 +781,11 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
     return
   }
   const activeIds = new Set()
-  const animatingId = vehicleAnimation?.vehicleId ? `vehicle-${vehicleAnimation.vehicleId}` : null
+  const animatingIds = new Set(
+    (Array.isArray(resolvedAnimations) ? resolvedAnimations : [])
+      .filter(item => item?.vehicleId != null)
+      .map(item => `vehicle-${item.vehicleId}`),
+  )
 
   vehicles.filter(v => Number.isFinite(v.lat) && Number.isFinite(v.lng)).forEach(vehicle => {
     const id = `vehicle-${vehicle.id}`
@@ -764,7 +803,7 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
     }
 
     // Skip overwrite during path animation.
-    if (id === animatingId) return
+    if (animatingIds.has(id)) return
 
     const from = marker.getLngLat()
     if (vehicleMotion === 'routed') {
@@ -798,7 +837,7 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
   })
 
   markersRef.current.forEach((marker, id) => {
-    if (!activeIds.has(id) && id !== animatingId) {
+    if (!activeIds.has(id) && !animatingIds.has(id)) {
       marker.remove()
       if (animationRef.current.has(id)) cancelAnimationFrame(animationRef.current.get(id))
       animationRef.current.delete(id)
@@ -807,63 +846,175 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
   })
 }
 
-function animateVehicleAlongPath(map, animation, markersRef, animationRef, telemetryFramesRef, restart = false) {
-  if (animation?.key && animation.key === animationRef.animationKey) return
-  if (animationRef.current != null) cancelAnimationFrame(animationRef.current)
-  animationRef.current = null
-  animationRef.animationKey = animation?.key || null
-  if (!animation?.path?.length || !animation.vehicleId) return
-
-  const markerId = `vehicle-${animation.vehicleId}`
-  let marker = markersRef.current.get(markerId)
-  const existed = !!marker
-  if (!marker) {
-    const element = vehicleMarkerElement()
-    element.style.setProperty('--pin-color', '#111111')
-    marker = new maplibregl.Marker({ element, anchor: 'center', rotationAlignment: 'map' }).setLngLat(animation.path[0]).addTo(map)
-    markersRef.current.set(markerId, marker)
+function syncAnimatedVehicles(map, animations, markersRef, routeAnimationRef, telemetryFramesRef) {
+  if (!routeAnimationRef.current) {
+    routeAnimationRef.current = { frameId: null, entries: new Map() }
   }
+  const controller = routeAnimationRef.current
+  const entries = controller.entries
   const telemetryFrames = telemetryFramesRef.current
-  if (telemetryFrames.has(markerId)) cancelAnimationFrame(telemetryFrames.get(markerId))
-  telemetryFrames.delete(markerId)
-  marker.trackingMotion = null
+  const activeMarkerIds = new Set()
 
-  const path = animation.path.filter(point => Array.isArray(point) && point.length >= 2
-    && Number.isFinite(point[0]) && Number.isFinite(point[1]))
-  if (path.length < 2) return
+  for (const animation of animations || []) {
+    if (!animation?.path?.length || animation.vehicleId == null) continue
+    const markerId = `vehicle-${animation.vehicleId}`
+    activeMarkerIds.add(markerId)
 
-  const started = performance.now()
-  const current = marker.getLngLat().toArray()
-  const prependCurrent = existed && !restart && !animation.startProgress && haversine(current, path[0]) > 2
-  if (prependCurrent) path.unshift(current)
-  const route = buildRoute(path)
-  if (route.coords.length < 2 || route.length <= 0) return
-  const startProgress = prependCurrent ? 0 : Math.max(0, Math.min(1, animation.startProgress || 0))
-  const duration = Math.max(3000, (animation.durationMs || 16000) * (1 - startProgress))
-  let lastFrame = started
-
-  const frame = now => {
-    const progress = startProgress + (1 - startProgress) * Math.min(1, (now - started) / duration)
-    const { position, bearing } = route.pointAtDistance(route.length * progress)
-    const dt = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000))
-    lastFrame = now
-    marker.setLngLat(position)
-    if (bearing != null && dt > 0) marker.setRotation(smoothHeading(marker.getRotation(), bearing, dt))
-
-    if (map.__followCamera && !map.__followPaused) {
-      // Use jumpTo to avoid camera jitter.
-      map.jumpTo({ center: position, zoom: Math.max(14, map.getZoom()) })
+    const existing = entries.get(markerId)
+    if (existing && animation.key && existing.key === animation.key) {
+      existing.loop = Boolean(animation.loop)
+      existing.drawTrail = Boolean(animation.drawTrail)
+      existing.color = animation.color || '#18181b'
+      existing.follow = animation.follow !== false
+      continue
     }
 
-    if (progress < 1) {
-      animationRef.current = requestAnimationFrame(frame)
-    } else {
-      animationRef.current = null
-      if (animation.loop) {
-        animationRef.animationKey = null
-        animateVehicleAlongPath(map, animation, markersRef, animationRef, telemetryFramesRef, true)
+    const path = animation.path.filter(point => Array.isArray(point) && point.length >= 2
+      && Number.isFinite(point[0]) && Number.isFinite(point[1]))
+    if (path.length < 2) continue
+
+    let marker = markersRef.current.get(markerId)
+    const existed = !!marker
+    const vehicleInfo = animation.vehicle || {
+      id: animation.vehicleId,
+      vehicle_type: animation.vehicleType,
+      status: 'active',
+    }
+    if (!marker) {
+      const element = vehicleMarkerElement(vehicleInfo)
+      element.style.setProperty('--pin-color', vehicleColor(vehicleInfo.status || 'active'))
+      marker = new maplibregl.Marker({ element, anchor: 'center', rotationAlignment: 'map', rotation: 0 })
+        .setLngLat(path[0])
+        .addTo(map)
+      if (vehicleInfo.license_plate) {
+        const routeInfo = vehicleInfo.assigned_route_id ? `Route: ${escapeHtml(vehicleInfo.assigned_route_id.slice(0, 18))}…` : ''
+        marker.getElement().addEventListener('click', () => popup(map, marker.getLngLat(), `<b>${escapeHtml(vehicleInfo.license_plate)}</b><br/>Status: ${escapeHtml(vehicleInfo.status || 'active')}<br/>${routeInfo}`))
+      }
+      markersRef.current.set(markerId, marker)
+    }
+
+    if (telemetryFrames.has(markerId)) cancelAnimationFrame(telemetryFrames.get(markerId))
+    telemetryFrames.delete(markerId)
+    marker.trackingMotion = null
+
+    const current = marker.getLngLat().toArray()
+    let route = buildRoute(path)
+    if (route.coords.length < 2 || route.length <= 0) continue
+
+    let startProgress = Math.max(0, Math.min(1, animation.startProgress || 0))
+    if (existed && !animation.loop && !animation.startProgress) {
+      const projected = animation.preserveRouteProgress ? route.project(current) : null
+      if (projected && projected.offset < 120) {
+        startProgress = Math.max(0, Math.min(0.95, projected.distance / route.length))
+      } else if (haversine(current, path[0]) > 2) {
+        const extended = buildRoute([current, ...path])
+        if (extended.coords.length >= 2 && extended.length > 0) route = extended
       }
     }
+
+    const fullDurationMs = Math.max(2500, animation.durationMs || 16000)
+    const duration = Math.max(1500, fullDurationMs * (1 - startProgress))
+    const now = performance.now()
+    const initialSample = route.pointAtDistance(route.length * startProgress)
+    marker.setLngLat(initialSample.position)
+    if (initialSample.bearing != null) marker.setRotation(initialSample.bearing)
+
+    if (animation.drawTrail) {
+      const routeSource = map.getSource('route')
+      routeSource?.setData(trailFeatures(route, route.length * startProgress, animation.color || '#18181b'))
+    }
+
+    entries.set(markerId, {
+      key: animation.key || `${markerId}:${path.length}`,
+      route,
+      startProgress,
+      fullDurationMs,
+      duration,
+      started: now,
+      lastFrame: now,
+      loop: Boolean(animation.loop),
+      drawTrail: Boolean(animation.drawTrail),
+      color: animation.color || '#18181b',
+      follow: animation.follow !== false,
+      lastTrailAt: now,
+      lastTrailSegment: initialSample.segmentIndex,
+      finished: false,
+    })
   }
-  animationRef.current = requestAnimationFrame(frame)
+
+  for (const markerId of Array.from(entries.keys())) {
+    if (!activeMarkerIds.has(markerId)) {
+      entries.delete(markerId)
+    }
+  }
+
+  const hasActive = Array.from(entries.values()).some(entry => !entry.finished)
+  if (!hasActive) {
+    if (controller.frameId != null) {
+      cancelAnimationFrame(controller.frameId)
+      controller.frameId = null
+    }
+    return
+  }
+
+  if (controller.frameId != null) return
+
+  const frame = (now) => {
+    controller.frameId = null
+    let stillRunning = false
+
+    for (const [markerId, entry] of entries) {
+      if (entry.finished) continue
+      const marker = markersRef.current.get(markerId)
+      if (!marker) {
+        entry.finished = true
+        continue
+      }
+
+      const rawDtMs = now - entry.lastFrame
+      if (rawDtMs > 500) {
+        // Keep progress smooth across backgrounded tabs instead of jumping ahead.
+        entry.started += rawDtMs - 16
+      }
+      const dt = Math.min(0.1, Math.max(0, rawDtMs / 1000))
+      entry.lastFrame = now
+
+      const progress = entry.startProgress + (1 - entry.startProgress) * Math.min(1, (now - entry.started) / entry.duration)
+      const distance = entry.route.length * progress
+      const sample = entry.route.pointAtDistance(distance)
+      marker.setLngLat(sample.position)
+      if (sample.bearing != null && dt > 0) {
+        marker.setRotation(smoothHeading(marker.getRotation(), sample.bearing, dt))
+      }
+
+      if (entry.drawTrail) {
+        if (progress >= 1 || sample.segmentIndex !== entry.lastTrailSegment || now - entry.lastTrailAt >= 100) {
+          map.getSource('route')?.setData(trailFeatures(entry.route, distance, entry.color))
+          entry.lastTrailAt = now
+          entry.lastTrailSegment = sample.segmentIndex
+        }
+      }
+
+      if (entry.follow && map.__followCamera && !map.__followPaused) {
+        map.jumpTo({ center: sample.position, zoom: Math.max(14, map.getZoom()) })
+      }
+
+      if (progress < 1) {
+        stillRunning = true
+      } else if (entry.loop) {
+        entry.startProgress = 0
+        entry.duration = entry.fullDurationMs
+        entry.started = now
+        stillRunning = true
+      } else {
+        entry.finished = true
+      }
+    }
+
+    if (stillRunning) {
+      controller.frameId = requestAnimationFrame(frame)
+    }
+  }
+
+  controller.frameId = requestAnimationFrame(frame)
 }

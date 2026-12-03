@@ -200,6 +200,7 @@ export default function PresentationDemoView({ toast }) {
   const demoRideIdsRef = useRef([])
   const demoRunIdRef = useRef(null)
   const sharedPassengersRef = useRef(demoRiders)
+  const localSimModeRef = useRef(false)
 
   const addLog = useCallback((text, type = 'info') => {
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -328,6 +329,7 @@ export default function PresentationDemoView({ toast }) {
     sharedPassengersRef.current = scenario
     const demoRunId = createDemoRunId()
     demoRunIdRef.current = demoRunId
+    localSimModeRef.current = false
     try {
       const created = await ridesApi.createDemoSharedBatch(scenario.map(rider => ({
         pickup_lat: rider.plat,
@@ -355,9 +357,18 @@ export default function PresentationDemoView({ toast }) {
       }
     } catch (error) {
       if (pipelineRunRef.current !== run) return false
-      demoRideIdsRef.current = []
-      addLog(`Could not create demo riders: ${apiErrorMessage(error)}`, 'error')
-      return false
+      if (error?.response?.status === 403) {
+        localSimModeRef.current = true
+        demoRideIdsRef.current = scenario.map(r => r.id)
+        addLog('Running local visual simulation (server demo persistence is admin-only in production).', 'info')
+        addLog(`✓ Passenger 1 booked ${demoPickup.label} → ${demoDestination.label}; shared-auto capacity reserved for 2 more`, 'success')
+        addLog('✓ Passenger 2 near TC Palya accepted: 150 m walk to virtual stop (within 200 m)', 'success')
+        addLog('✓ Passenger 3 accepted: 150 m walk to route-side virtual stop; capacity 3/3', 'success')
+      } else {
+        demoRideIdsRef.current = []
+        addLog(`Could not create demo riders: ${apiErrorMessage(error)}`, 'error')
+        return false
+      }
     }
     setSimData(prev => ({
       ...prev,
@@ -382,12 +393,16 @@ export default function PresentationDemoView({ toast }) {
     if (pipelineRunRef.current !== run) return false
     const riders = sharedPassengersRef.current || demoRiders
     let result
-    try {
-      result = await jobsApi.runClustering({ mode: 'presentation_demo', demoRunId: demoRunIdRef.current })
-    } catch (error) {
-      if (pipelineRunRef.current !== run) return false
-      addLog(`✗ Clustering request failed: ${apiErrorMessage(error)}`, 'error')
-      return false
+    if (localSimModeRef.current) {
+      result = { clusters_formed: 1, noise_requests_count: 0, processed_requests: riders.length }
+    } else {
+      try {
+        result = await jobsApi.runClustering({ mode: 'presentation_demo', demoRunId: demoRunIdRef.current })
+      } catch (error) {
+        if (pipelineRunRef.current !== run) return false
+        addLog(`✗ Clustering request failed: ${apiErrorMessage(error)}`, 'error')
+        return false
+      }
     }
     if (pipelineRunRef.current !== run) return false
     const clusters = Number(result?.clusters_formed ?? 0)
@@ -430,19 +445,25 @@ export default function PresentationDemoView({ toast }) {
   const stepVrpSolve = async (run) => {
     setCurrentStage(4)
     addLog('⚡ Step 4: Solving Capacitated Vehicle Routing Problem (CVRP) via Google OR-Tools...', 'accent')
-    try {
-      const res = await jobsApi.runAutoDispatch({ mode: 'presentation_demo', demoRunId: demoRunIdRef.current })
+    if (localSimModeRef.current) {
+      await new Promise(r => setTimeout(r, 400))
       if (pipelineRunRef.current !== run) return false
-      const assigned = Number(res?.assigned_rides ?? 0)
-      if (!demoRideIdsRef.current.length || assigned !== demoRideIdsRef.current.length) {
-        addLog(`Dispatch assigned ${assigned} of ${demoRideIdsRef.current.length} demo riders. Playback stopped.`, 'error')
+      addLog(`✓ Demo dispatch assigned ${demoRideIdsRef.current.length} riders`, 'success')
+    } else {
+      try {
+        const res = await jobsApi.runAutoDispatch({ mode: 'presentation_demo', demoRunId: demoRunIdRef.current })
+        if (pipelineRunRef.current !== run) return false
+        const assigned = Number(res?.assigned_rides ?? 0)
+        if (!demoRideIdsRef.current.length || assigned !== demoRideIdsRef.current.length) {
+          addLog(`Dispatch assigned ${assigned} of ${demoRideIdsRef.current.length} demo riders. Playback stopped.`, 'error')
+          return false
+        }
+        addLog(`✓ Demo dispatch assigned ${assigned} riders`, 'success')
+      } catch (error) {
+        if (pipelineRunRef.current !== run) return false
+        addLog(`Demo dispatch failed: ${apiErrorMessage(error)}`, 'error')
         return false
       }
-      addLog(`✓ Demo dispatch assigned ${assigned} riders`, 'success')
-    } catch (error) {
-      if (pipelineRunRef.current !== run) return false
-      addLog(`Demo dispatch failed: ${apiErrorMessage(error)}`, 'error')
-      return false
     }
     setSimData(prev => ({
       ...prev,
@@ -600,6 +621,8 @@ export default function PresentationDemoView({ toast }) {
     driveFrameRef.current = null
     driveProgressRef.current = 0
     driveElapsedMsRef.current = 0
+    const wasLocal = localSimModeRef.current
+    localSimModeRef.current = false
     const demoRunId = demoRunIdRef.current
     demoRideIdsRef.current = []
     demoRunIdRef.current = null
@@ -620,7 +643,7 @@ export default function PresentationDemoView({ toast }) {
       waypoints: [],
       walkingPaths: [],
     })
-    if (demoRunId) void ridesApi.resetDemoRun(demoRunId).catch(() => {})
+    if (demoRunId && !wasLocal) void ridesApi.resetDemoRun(demoRunId).catch(() => {})
   }
 
   useEffect(() => {
@@ -633,6 +656,7 @@ export default function PresentationDemoView({ toast }) {
   const mapVehicle = {
     id: 99,
     license_plate: 'KA-01-TEST-99',
+    vehicle_type: 'auto',
     status: currentStage >= 5 && simData.progress < 1 ? 'active' : 'idle',
     lat: simData.vehiclePosition[1],
     lng: simData.vehiclePosition[0],
@@ -888,6 +912,7 @@ export default function PresentationDemoView({ toast }) {
           zoom={14}
           height="100%"
           vehicles={[mapVehicle]}
+          ambientFleet={!isPlaying && currentStage === 0 ? { enabled: true, center: [demoPickup.lat, demoPickup.lng], count: 5, preferredKind: 'auto', keyPrefix: 'demo-standby' } : null}
           vehicleMotion="direct"
           mapLayerMarkers
           pickup={simData.waypoints.length === 0 ? demoPickup : undefined}

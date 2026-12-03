@@ -2,14 +2,13 @@
 
 ## Production passenger tracking
 
-Passenger route animation is enabled by default on the booking map and in
-fullscreen tracking. Set `VITE_PASSENGER_ROUTE_ANIMATION=false` in
-`frontend/.env.local` or in GitHub Actions variables and rebuild to use the
-original tracking renderer. Open an active ride to see the vehicle animate
-between real GPS updates.
-Stored pooled routes support snapping and trail progress; rides without a
-stored route glide between fixes without snapping to the booking preview.
-The standalone demo and synthetic WebSocket are local only.
+Passenger and fleet vehicle animations are always enabled across live,
+demo, and production builds. On active rides, real GPS updates drive
+road-snapped playback via `animatePassengerFix`, and when no physical
+vehicle telemetry is arriving, the map smoothly animates the vehicle
+along the assigned approach or trip route. Nearby ambient vehicles also
+cruise on the passenger home map, driver navigation/route previews, and
+admin fleet/route views.
 
 To replay the passenger renderer on 23 Bengaluru road routes, run
 `node frontend/scripts/verify-bengaluru-tracking.mjs` from the repository root.
