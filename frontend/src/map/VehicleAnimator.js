@@ -1,12 +1,16 @@
-import { buildRoute, haversine, lerpAngle } from './routeUtils.js'
+import { buildRoute, lerpAngle } from './routeUtils.js'
 
 export const SPEEDS = { bike: 8, auto: 7, car: 10, suv: 10 }
 export const STOP_SECONDS = 1.5
 const RAMP_METRES = 20
-const GLIDE_SECONDS = 1
-const MAX_JUMP = 200
 const SNAP_METRES = 65
+const MAX_SPEED_MPS = 45
+const JITTER_METRES = 2
+const SPEED_RESPONSE_SECONDS = 0.35
+const STALE_MS = 20_000
 const TURN_RATE = -60 * Math.log(0.85)
+const timestampValue = value => Number.isFinite(value) ? value
+  : typeof value === 'string' ? Number.isFinite(Number(value)) ? Number(value) : Date.parse(value) : null
 
 export default class VehicleAnimator {
   constructor({ type = 'car', coords = [], pickupDistance, live = false, onUpdate, onArrivePickup, onArriveDrop, sharedClock = false } = {}) {
@@ -15,15 +19,29 @@ export default class VehicleAnimator {
     this.setRoute(coords, pickupDistance)
   }
 
-  setRoute(coords, pickupDistance) {
-    this.route = buildRoute(coords)
-    this.pickup = pickupDistance == null ? null : Math.min(this.route.length, Math.max(0, pickupDistance))
+  setRoute(coords, pickupDistance, { preservePosition } = {}) {
+    let routeCoords = coords
+    let pickupOffset = 0
+    if (this.live && preservePosition?.every(Number.isFinite) && coords.length > 1) {
+      const original = buildRoute(coords)
+      const projection = original.project(preservePosition)
+      const sample = original.pointAtDistance(projection.distance)
+      const connector = buildRoute([preservePosition, sample.position]).length
+      routeCoords = [preservePosition, sample.position, ...original.coords.slice(sample.segmentIndex + 1)]
+      pickupOffset = pickupDistance == null ? 0 : connector - projection.distance
+    }
+    this.route = buildRoute(routeCoords)
+    this.pickup = pickupDistance == null ? null : Math.min(this.route.length, Math.max(0, pickupDistance + pickupOffset))
     this.distance = 0
     this.heading = this.route.pointAtDistance(0).bearing
     this.lastFix = null
-    this.glide = null
+    this.liveGoal = 0
+    this.liveVelocity = 0
+    this.liveSpeed = this.speed
     this.wait = 0
     this.status = 'IDLE'
+    const sample = this.route.pointAtDistance(0)
+    this.sample = { ...sample, distanceTravelled: 0 }
   }
 
   setSpeed(mps) { if (Number.isFinite(mps) && mps > 0) this.speed = mps }
@@ -64,27 +82,73 @@ export default class VehicleAnimator {
     if (status === 'WAITING_DROP' || (previous === 'TO_DROP' && status === 'COMPLETED')) this.onArriveDrop?.()
   }
 
-  animateTo(position) {
-    if (!this.live || this.destroyed || !this.route.coords.length || !position.every(Number.isFinite)) return false
+  animateTo(position, timestamp) {
+    if (!this.live || this.destroyed || !this.route.coords.length
+      || !Array.isArray(position) || !position.every(Number.isFinite)) return false
+    const now = performance.now()
+    const observedAt = timestampValue(timestamp)
     const previous = this.lastFix
-    const fix = this.route.project(position, previous?.distance ?? this.distance)
-    if (fix.offset > SNAP_METRES || (previous && (
-      fix.distance < previous.distance || fix.distance - previous.distance > MAX_JUMP
-      || haversine(previous.position, position) > MAX_JUMP))) return false
-    this.lastFix = { ...fix, position }
-    this.glide = { from: this.distance, to: Math.max(this.distance, fix.distance), elapsed: 0 }
+    if (previous && Number.isFinite(observedAt) && Number.isFinite(previous.timestamp)
+      && observedAt <= previous.timestamp) return false
+
+    const receivedSeconds = previous ? Math.max(0, (now - previous.receivedAt) / 1000) : 0
+    const observedSeconds = previous && Number.isFinite(observedAt) && Number.isFinite(previous.timestamp)
+      ? (observedAt - previous.timestamp) / 1000 : receivedSeconds
+    const elapsed = Math.max(0.25, observedSeconds > 0 ? observedSeconds : receivedSeconds)
+    const silence = previous ? now - previous.receivedAt : 0
+    const priorDistance = previous?.distance ?? this.distance
+    const stale = !!previous && (silence >= STALE_MS || elapsed >= STALE_MS / 1000)
+    const maxForward = stale ? this.route.length : Math.min(this.route.length, priorDistance + elapsed * MAX_SPEED_MPS + 25)
+    let fix = this.route.project(position, priorDistance)
+
+    if (fix.offset > SNAP_METRES) return false
+    if (previous && fix.distance > maxForward) {
+      const ahead = this.route.project(position, priorDistance, priorDistance, maxForward)
+      if (ahead.offset > SNAP_METRES) return false
+      fix = ahead
+    }
+    // A short backward correction is useful while the displayed marker is
+    // intentionally behind delayed GPS; larger backtracking is rejected.
+    if (previous && fix.distance < this.distance - 2 && !stale) return false
+
+    const progress = Math.max(this.distance, fix.distance)
+    const moved = previous ? fix.distance - previous.distance : progress - this.distance
+    this.lastFix = {
+      distance: fix.distance,
+      position,
+      receivedAt: now,
+      timestamp: Number.isFinite(observedAt) ? observedAt : previous?.timestamp ?? null,
+    }
+
+    this.liveGoal = progress
+    if (previous && Math.abs(moved) < JITTER_METRES) {
+      // Ignore metre-scale GPS wander without restarting a pending glide.
+      this.liveSpeed = this.liveGoal - this.distance > JITTER_METRES ? this.liveSpeed : 0
+    } else {
+      const inferred = previous ? Math.max(0, moved) / elapsed : this.speed
+      this.liveSpeed = Math.min(MAX_SPEED_MPS, inferred || (progress > this.distance ? this.speed : 0))
+    }
     return true
   }
 
   tick(dt) {
     if (!this.running || !this.route.coords.length) return
     if (this.live) {
-      if (this.glide) {
-        const glide = this.glide
-        glide.elapsed += dt
-        const t = Math.min(glide.elapsed / GLIDE_SECONDS, 1)
-        this.distance = glide.from + (glide.to - glide.from) * t * t * (3 - 2 * t)
-        if (t === 1) this.glide = null
+      if (this.liveGoal > this.distance && dt > 0) {
+        const decay = Math.exp(-dt / SPEED_RESPONSE_SECONDS)
+        const previousVelocity = this.liveVelocity
+        this.liveVelocity = this.liveSpeed + (previousVelocity - this.liveSpeed) * decay
+        const remaining = this.liveGoal - this.distance
+        const step = this.liveSpeed * dt
+          + (previousVelocity - this.liveSpeed) * SPEED_RESPONSE_SECONDS * (1 - decay)
+        if (step >= remaining) {
+          this.distance = this.liveGoal
+          this.liveVelocity = 0
+        } else {
+          this.distance += step
+        }
+      } else if (this.liveGoal <= this.distance) {
+        this.liveVelocity = 0
       }
     } else if (this.wait > 0) {
       this.wait = Math.max(0, this.wait - dt)

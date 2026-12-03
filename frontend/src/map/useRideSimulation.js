@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import VehicleAnimator, { SPEEDS, STOP_SECONDS } from './VehicleAnimator.js'
 import { buildRoute, fetchRoute, haversine } from './routeUtils.js'
+import { createReconnectingSocket } from './reconnectingSocket.js'
 
 export const CITY = [77.5946, 12.9716]
 const TYPES = Object.keys(SPEEDS)
@@ -27,11 +28,14 @@ export default function useRideSimulation({ count = 12, live, multiplier, draw }
     let frame
     let last
     let lastSidebar = -Infinity
-    let socket
+    let disconnectSocket
 
     function install(id, type, coords, pickupDistance, revision) {
-      fleet.get(id)?.animator?.destroy()
+      const previous = fleet.get(id)
+      const preservePosition = live ? previous?.animator?.sample?.position : null
+      previous?.animator?.destroy()
       const animator = new VehicleAnimator({ type, coords, pickupDistance, live, sharedClock: true })
+      if (preservePosition) animator.setRoute(coords, pickupDistance, { preservePosition })
       const car = { id, type, animator, revision, completedFor: 0 }
       fleet.set(id, car)
       animator.start()
@@ -69,21 +73,25 @@ export default function useRideSimulation({ count = 12, live, multiplier, draw }
     }
 
     if (live) {
-      socket = new WebSocket(import.meta.env.VITE_VEHICLE_WS_URL || 'ws://localhost:8000/ws/vehicles')
-      socket.onopen = () => setConnection('Synthetic GPS feed connected')
-      socket.onclose = () => setConnection('Feed disconnected. Start the demo server, then toggle Live mode.')
-      socket.onerror = () => setConnection('Could not connect to the demo feed.')
-      socket.onmessage = ({ data }) => {
-        try {
-          const records = JSON.parse(data)
-          if (!Array.isArray(records)) return
-          for (const record of records) {
-            if (record.id == null || !Number.isFinite(record.lat) || !Number.isFinite(record.lng)) continue
-            const older = pending.get(record.id)
-            pending.set(record.id, { ...record, coords: record.coords ?? (older?.revision === record.revision ? older.coords : undefined) })
-          }
-        } catch { /* Ignore invalid feed messages. */ }
-      }
+      disconnectSocket = createReconnectingSocket(
+        import.meta.env.VITE_VEHICLE_WS_URL || 'ws://localhost:8000/ws/vehicles',
+        {
+          onOpen: () => setConnection('Synthetic GPS feed connected'),
+          onError: () => setConnection('Feed connection issue. Reconnecting…'),
+          onDisconnect: () => setConnection('Feed disconnected. Reconnecting…'),
+          onMessage: ({ data }) => {
+            try {
+              const records = JSON.parse(data)
+              if (!Array.isArray(records)) return
+              for (const record of records) {
+                if (record.id == null || !Number.isFinite(record.lat) || !Number.isFinite(record.lng)) continue
+                const older = pending.get(record.id)
+                pending.set(record.id, { ...record, coords: record.coords ?? (older?.revision === record.revision ? older.coords : undefined) })
+              }
+            } catch { /* Ignore invalid feed messages. */ }
+          },
+        },
+      )
     } else {
       for (let i = 0; i < count; i++) enqueue(i + 1, randomPoint(), TYPES[Math.floor(Math.random() * TYPES.length)])
     }
@@ -103,7 +111,8 @@ export default function useRideSimulation({ count = 12, live, multiplier, draw }
           car = install(record.id, record.type, record.coords, record.pickupDistance, record.revision)
         }
         if (car && car.revision === record.revision) {
-          if (car.animator.animateTo([record.lng, record.lat])) car.animator.setLiveStatus(record.status)
+          const timestamp = record.fixTimestamp ?? record.timestamp ?? record.updated_at ?? record.created_at
+          if (car.animator.animateTo([record.lng, record.lat], timestamp)) car.animator.setLiveStatus(record.status)
         }
       }
       pending.clear()
@@ -140,11 +149,8 @@ export default function useRideSimulation({ count = 12, live, multiplier, draw }
       document.removeEventListener('visibilitychange', visibility)
       cancelAnimationFrame(frame)
       controller.abort()
+      disconnectSocket?.()
       for (const car of fleet.values()) car.animator?.destroy()
-      if (socket) {
-        socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null
-        socket.close()
-      }
     }
   }, [count, live])
   return { vehicles, connection }

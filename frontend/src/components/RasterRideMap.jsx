@@ -1,6 +1,8 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
+import { animatePassengerFix } from '../map/passengerMotion.js'
+import { telemetryPath, vehicleKind, vehicleSvg } from './vehicleTracking.js'
 
 const attribution = '&copy; <a href="https://stadiamaps.com/attribution/">Stadia Maps</a> &copy; <a href="https://openmaptiles.org/">OpenMapTiles</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
 
@@ -62,15 +64,94 @@ function addPoint(layer, point, label, color = '#171717', radius = 8) {
   return marker.addTo(layer)
 }
 
+function createVehicleMarker(layer, vehicle) {
+  const kind = vehicleKind(vehicle)
+  const root = document.createElement('div')
+  root.setAttribute('role', 'img')
+  root.setAttribute('aria-label', `${kind} location`)
+  root.style.cssText = 'width:44px;height:58px;display:flex;align-items:center;justify-content:center;'
+  const body = document.createElement('div')
+  body.style.cssText = 'width:42px;height:58px;transform-origin:center;filter:drop-shadow(0 3px 3px rgba(0,0,0,.35));'
+  body.innerHTML = vehicleSvg(kind)
+  root.appendChild(body)
+
+  const marker = L.marker([vehicle.lat, vehicle.lng], {
+    icon: L.divIcon({ html: root, className: '', iconSize: [44, 58], iconAnchor: [22, 29] }),
+    title: vehicle.license_plate || 'Vehicle',
+    keyboard: false,
+  }).addTo(layer)
+  if (vehicle.license_plate) {
+    const label = document.createElement('span')
+    label.textContent = vehicle.license_plate
+    marker.bindTooltip(label)
+  }
+
+  let point = [vehicle.lng, vehicle.lat]
+  let heading = Number.isFinite(vehicle.bearing) ? vehicle.bearing : 0
+  const adapter = {
+    getLngLat: () => ({ toArray: () => point }),
+    setLngLat: next => {
+      point = next
+      marker.setLatLng(toLatLng(next))
+    },
+    getRotation: () => heading,
+    setRotation: next => {
+      heading = next
+      body.style.transform = `rotate(${next}deg)`
+    },
+  }
+  adapter.setRotation(heading)
+  return { marker, adapter, kind }
+}
+
+function createMotionMapAdapter(layers, mapRef) {
+  const routeSource = {
+    setData(data) {
+      const layer = layers.current?.trail
+      if (!layer) return
+      const lines = layer.getLayers()
+      let count = 0
+      for (const item of data.features) {
+        const coordinates = item.geometry?.coordinates
+        if (item.geometry?.type !== 'LineString' || !Array.isArray(coordinates) || coordinates.length < 2) continue
+        const points = coordinates.map(toLatLng)
+        const color = item.properties?.tint || '#2563eb'
+        const line = lines[count++]
+        if (line) line.setLatLngs(points).setStyle({ color })
+        else L.polyline(points, { color, weight: 4, opacity: 0.9, interactive: false }).addTo(layer)
+      }
+      for (const line of lines.slice(count)) layer.removeLayer(line)
+    },
+  }
+  return {
+    __trackingRoute: [],
+    __followCamera: false,
+    __followPaused: false,
+    lastCameraMove: -Infinity,
+    getSource: name => name === 'route' ? routeSource : null,
+    jumpTo({ center }) {
+      const now = performance.now()
+      if (now - this.lastCameraMove < 50) return
+      this.lastCameraMove = now
+      mapRef.current?.panTo(toLatLng(center), { animate: false })
+    },
+  }
+}
+
 export default function RasterRideMap({
   apiBaseUrl, getToken, center, zoom, pickup, destination, routeGeometry, waypoints,
-  walkingPaths, heatCells, vehicles, followCamera, onMapClick,
+  walkingPaths, heatCells, vehicles, vehicleMotion = 'smooth', followCamera, onMapClick,
 }) {
   const container = useRef(null)
   const mapRef = useRef(null)
   const layers = useRef(null)
+  const vehicleMarkers = useRef(new Map())
+  const motionFrames = useRef(new Map())
+  const wasFollowing = useRef(false)
+  const motionMap = useRef(null)
   const followPaused = useRef(false)
   const leader = vehicles.find(hasCoordinates)
+  const tracksRoute = vehicleMotion === 'routed' && !!leader
   const [tilesUnavailable, setTilesUnavailable] = useState(false)
   const [showRecenter, setShowRecenter] = useState(false)
   const [centerLat, centerLng] = center
@@ -102,11 +183,14 @@ export default function RasterRideMap({
       heat: L.layerGroup().addTo(map),
       paths: L.layerGroup().addTo(map),
       stops: L.layerGroup().addTo(map),
+      trail: L.layerGroup().addTo(map),
       vehicles: L.layerGroup().addTo(map),
     }
+    motionMap.current = createMotionMapAdapter(layers, mapRef)
     map.on('click', pick)
     map.on('dragstart', () => {
       followPaused.current = true
+      if (motionMap.current) motionMap.current.__followPaused = true
       setShowRecenter(true)
     })
     const resizeObserver = new ResizeObserver(() => map.invalidateSize({ pan: false }))
@@ -120,21 +204,30 @@ export default function RasterRideMap({
     })
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
 
+    const activeFrames = motionFrames.current
+    const activeVehicleMarkers = vehicleMarkers.current
     return () => {
       resizeObserver.disconnect()
       themeObserver.disconnect()
       tiles.tileRequests.forEach(controller => controller.abort())
+      activeFrames.forEach(frameId => cancelAnimationFrame(frameId))
+      activeFrames.clear()
+      activeVehicleMarkers.forEach(({ marker }) => marker.remove())
+      activeVehicleMarkers.clear()
       map.remove()
       layers.current = null
       mapRef.current = null
+      motionMap.current = null
+      wasFollowing.current = false
     }
   }, [apiBaseUrl, getToken])
 
   useEffect(() => {
-    if (!followCamera) mapRef.current?.panTo([centerLat, centerLng], { animate: false })
-  }, [centerLat, centerLng, followCamera, apiBaseUrl, getToken])
+    if (!followCamera && !tracksRoute) mapRef.current?.panTo([centerLat, centerLng], { animate: false })
+  }, [centerLat, centerLng, followCamera, tracksRoute, apiBaseUrl, getToken])
 
   useEffect(() => {
+    if (motionMap.current) motionMap.current.__trackingRoute = routeGeometry
     const group = layers.current?.paths.clearLayers()
     if (!group) return
     walkingPaths.forEach(path => {
@@ -142,12 +235,13 @@ export default function RasterRideMap({
         L.polyline(path.geometry.map(toLatLng), { color: '#777', dashArray: '4 5', interactive: false }).addTo(group)
       }
     })
-    if (routeGeometry.length > 1) {
+    if (routeGeometry.length > 1 && !tracksRoute) {
       const points = routeGeometry.map(toLatLng)
       L.polyline(points, { color: '#fff', weight: 8, interactive: false }).addTo(group)
       L.polyline(points, { color: '#171717', weight: 4, interactive: false }).addTo(group)
     }
-  }, [routeGeometry, walkingPaths, apiBaseUrl, getToken])
+    if (!tracksRoute) layers.current?.trail.clearLayers()
+  }, [routeGeometry, walkingPaths, tracksRoute, apiBaseUrl, getToken])
 
   useEffect(() => {
     if (routeGeometry.length > 1 && !followCamera) {
@@ -176,13 +270,75 @@ export default function RasterRideMap({
   }, [heatCells, apiBaseUrl, getToken])
 
   useEffect(() => {
-    const group = layers.current?.vehicles.clearLayers()
-    if (!group) return
-    vehicles.forEach(vehicle => addPoint(group, vehicle, vehicle.license_plate || 'Vehicle', '#2563eb'))
-    if (followCamera && !followPaused.current && leader) {
-      mapRef.current?.panTo([leader.lat, leader.lng], { animate: false })
+    const map = mapRef.current
+    const group = layers.current?.vehicles
+    const adapterMap = motionMap.current
+    if (!map || !group || !adapterMap) return
+
+    adapterMap.__trackingRoute = routeGeometry
+    adapterMap.__followCamera = followCamera
+    adapterMap.__followPaused = followPaused.current
+    const recenter = followCamera && !wasFollowing.current
+    wasFollowing.current = followCamera
+    const activeIds = new Set()
+
+    for (const vehicle of vehicles) {
+      if (!hasCoordinates(vehicle)) continue
+      const id = `vehicle-${vehicle.id}`
+      const target = [vehicle.lng, vehicle.lat]
+      activeIds.add(id)
+      let entry = vehicleMarkers.current.get(id)
+      if (!entry) {
+        entry = createVehicleMarker(group, vehicle)
+        vehicleMarkers.current.set(id, entry)
+      } else if (entry.kind !== vehicleKind(vehicle)) {
+        if (motionFrames.current.has(id)) cancelAnimationFrame(motionFrames.current.get(id))
+        motionFrames.current.delete(id)
+        entry.adapter.trackingMotion = null
+        const replacement = createVehicleMarker(group, vehicle)
+        entry.marker.remove()
+        entry = replacement
+        vehicleMarkers.current.set(id, entry)
+      }
+
+      if (vehicleMotion === 'direct') {
+        if (motionFrames.current.has(id)) cancelAnimationFrame(motionFrames.current.get(id))
+        motionFrames.current.delete(id)
+        entry.adapter.trackingMotion = null
+        entry.adapter.setLngLat(target)
+        if (Number.isFinite(vehicle.bearing)) entry.adapter.setRotation(vehicle.bearing)
+        continue
+      }
+
+      const current = entry.adapter.getLngLat().toArray()
+      const path = vehicleMotion === 'smooth' ? telemetryPath(current, target, routeGeometry) : undefined
+      const sourceTimestamp = vehicle.fixTimestamp ?? vehicle.updated_at ?? vehicle.created_at
+      const fixTimestamp = Number.isFinite(sourceTimestamp) ? sourceTimestamp
+        : typeof sourceTimestamp === 'string' ? Date.parse(sourceTimestamp) : undefined
+      animatePassengerFix(adapterMap, entry.adapter, {
+        ...vehicle,
+        fixTimestamp,
+        trackingKey: vehicle.trackingKey || `${id}:${vehicleMotion}`,
+        trackingSnap: vehicleMotion === 'routed' && vehicle.trackingSnap,
+        trackingPath: path,
+        trackingDrawTrail: vehicleMotion === 'routed',
+      }, target, id, motionFrames.current)
     }
-  }, [vehicles, followCamera, leader, apiBaseUrl, getToken])
+
+    vehicleMarkers.current.forEach((entry, id) => {
+      if (activeIds.has(id)) return
+      if (motionFrames.current.has(id)) cancelAnimationFrame(motionFrames.current.get(id))
+      motionFrames.current.delete(id)
+      entry.marker.remove()
+      vehicleMarkers.current.delete(id)
+    })
+
+    if ((recenter || (followCamera && vehicleMotion === 'direct')) && !followPaused.current && leader) {
+      const entry = vehicleMarkers.current.get(`vehicle-${leader.id}`)
+      const point = entry?.adapter.getLngLat().toArray()
+      if (point) map.panTo(toLatLng(point), { animate: false })
+    }
+  }, [vehicles, routeGeometry, vehicleMotion, followCamera, leader, apiBaseUrl, getToken])
 
   return (
     <>
@@ -191,8 +347,10 @@ export default function RasterRideMap({
         <button type="button" className="absolute bottom-8 right-3 z-[1000] rounded-full bg-background px-4 py-2 text-sm font-semibold text-foreground shadow"
           onClick={() => {
             followPaused.current = false
+            if (motionMap.current) motionMap.current.__followPaused = false
             setShowRecenter(false)
-            mapRef.current?.panTo([leader.lat, leader.lng], { animate: false })
+            const point = vehicleMarkers.current.get(`vehicle-${leader.id}`)?.adapter.getLngLat().toArray()
+            if (point) mapRef.current?.panTo(toLatLng(point), { animate: false })
           }}>
           Recenter
         </button>

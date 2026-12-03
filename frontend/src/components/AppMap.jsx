@@ -5,8 +5,9 @@ import * as maplibregl from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
-import { headingDelta, telemetryPath, vehicleKind, vehicleSvg } from './vehicleTracking'
-import { animatePassengerFix, lineFeatureData } from '../map/passengerMotion.js'
+import { telemetryPath, vehicleKind, vehicleSvg } from './vehicleTracking'
+import { animatePassengerFix, lineFeatureData, smoothHeading } from '../map/passengerMotion.js'
+import { buildRoute, haversine } from '../map/routeUtils.js'
 import { canCreateMapContext } from '../map/webgl.js'
 
 setWorkerUrl(workerUrl)
@@ -182,7 +183,10 @@ function vehicleColor(status) {
 
 function cleanupMap(map, animationRef, routeAnimationRef, markersRef) {
   animationRef.current.forEach(frame => cancelAnimationFrame(frame))
+  animationRef.current.clear()
   if (routeAnimationRef.current) cancelAnimationFrame(routeAnimationRef.current)
+  routeAnimationRef.current = null
+  routeAnimationRef.animationKey = null
   if (map?.__smartRouteDraw?.frameId) cancelAnimationFrame(map.__smartRouteDraw.frameId)
   markersRef.current.forEach(marker => marker.remove())
   markersRef.current.clear()
@@ -313,12 +317,14 @@ export default function AppMap({
   const initialZoom = useRef(zoom)
   const onMapClickRef = useRef(onMapClick)
   const fittedRouteRef = useRef(null)
+  const tracksRoute = vehicleMotion === 'routed' && vehicleRenderMode !== 'geojson'
+    && vehicles.some(vehicle => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng))
 
   useEffect(() => { onMapClickRef.current = onMapClick }, [onMapClick])
 
   const latestPropsRef = useRef(null)
   useEffect(() => {
-    latestPropsRef.current = { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera }
+    latestPropsRef.current = { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera, tracksRoute }
   })
 
   useEffect(() => {
@@ -431,11 +437,11 @@ export default function AppMap({
 
         setupBaseSourcesAndLayers(map)
         // Props may have changed while the style was loading; use the latest snapshot.
-        const snap = latestPropsRef.current || { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera }
+        const snap = latestPropsRef.current
         map.__followCamera = snap.followCamera
         updateOverlays(map, snap)
         syncMarkers(map, snap.vehicles, markersRef, animationRef, snap.vehicleAnimation, snap.vehicleMotion, snap.vehicleRenderMode)
-        animateVehicleAlongPath(map, snap.vehicleAnimation, markersRef, routeAnimationRef, snap.followCamera)
+        animateVehicleAlongPath(map, snap.vehicleAnimation, markersRef, routeAnimationRef, animationRef)
       })
 
       mapRef.current = map
@@ -450,7 +456,6 @@ export default function AppMap({
       mapRef.current = null
     }
     // Map init runs once; the effects below handle prop changes, so they must not re-create the map.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [getToken, useRasterMap])
 
   useEffect(() => {
@@ -473,7 +478,7 @@ export default function AppMap({
             if (!snap) return
             updateOverlays(current, snap)
             syncMarkers(current, snap.vehicles, markersRef, animationRef, snap.vehicleAnimation, snap.vehicleMotion, snap.vehicleRenderMode)
-            animateVehicleAlongPath(current, snap.vehicleAnimation, markersRef, routeAnimationRef, snap.followCamera)
+            animateVehicleAlongPath(current, snap.vehicleAnimation, markersRef, routeAnimationRef, animationRef)
           })
         } catch {
           // Keep the current style when reload fails.
@@ -487,27 +492,39 @@ export default function AppMap({
   const [centerLat, centerLng] = center
   useEffect(() => {
     const map = mapRef.current
-    if (map && !followCamera && !map.__followPaused) map.easeTo({ center: [centerLng, centerLat], duration: 500 })
-  }, [centerLat, centerLng, followCamera])
+    if (map && !tracksRoute && !followCamera && !map.__followPaused) {
+      map.easeTo({ center: [centerLng, centerLat], duration: 500 })
+    }
+  }, [centerLat, centerLng, followCamera, tracksRoute])
 
   useEffect(() => {
     const map = mapRef.current
     if (map?.getSource('route')) {
-      updateOverlays(map, { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers })
+      updateOverlays(map, { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, tracksRoute })
     }
-  }, [routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers])
+  }, [routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers, tracksRoute])
 
   useEffect(() => {
     const map = mapRef.current
     if (!map?.getSource('vehicles')) return
+    const startFollowing = followCamera && !map.__followCamera
     map.__followCamera = followCamera
     syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, vehicleMotion, vehicleRenderMode)
+    if (startFollowing && tracksRoute) {
+      const leader = vehicles.find(vehicle => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng))
+      const marker = markersRef.current.get(`vehicle-${leader.id}`)
+      if (marker) {
+        map.__followPaused = false
+        setFollowPaused(false)
+        map.jumpTo({ center: marker.getLngLat() })
+      }
+    }
     if (vehicleMotion === 'direct' && followCamera && !map.__followPaused) {
       const leader = vehicles.find(vehicle => vehicle.lat != null && vehicle.lng != null)
       if (leader) map.jumpTo({ center: [leader.lng, leader.lat] })
     }
-    animateVehicleAlongPath(map, vehicleAnimation, markersRef, routeAnimationRef, followCamera)
-  }, [vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera])
+    animateVehicleAlongPath(map, vehicleAnimation, markersRef, routeAnimationRef, animationRef)
+  }, [vehicles, vehicleAnimation, vehicleMotion, vehicleRenderMode, followCamera, routeGeometry, tracksRoute])
 
   useEffect(() => {
     const map = mapRef.current
@@ -536,6 +553,7 @@ export default function AppMap({
             walkingPaths={walkingPaths}
             heatCells={heatCells}
             vehicles={vehicles}
+            vehicleMotion={vehicleMotion}
             followCamera={followCamera}
             onMapClick={onMapClick}
           />
@@ -570,10 +588,13 @@ export default function AppMap({
   )
 }
 
-function updateOverlays(map, { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers = false }) {
+function updateOverlays(map, { routeGeometry, waypoints, walkingPaths, heatCells, pickup, destination, pickupPulse, mapLayerMarkers = false, tracksRoute }) {
   map.__trackingRoute = routeGeometry
   const routeSource = map.getSource('route')
-  if (routeSource) {
+  if (tracksRoute) {
+    if (map.__smartRouteDraw?.frameId) cancelAnimationFrame(map.__smartRouteDraw.frameId)
+    map.__smartRouteDraw = null
+  } else if (routeSource) {
     const coords = routeGeometry.length > 1 ? routeGeometry : []
     drawRoute(map, routeSource, coords)
   }
@@ -716,7 +737,7 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
     const source = map.getSource('vehicles')
     source?.setData({
       type: 'FeatureCollection',
-      features: vehicles.filter(vehicle => vehicle.lat != null && vehicle.lng != null).map(vehicle => ({
+      features: vehicles.filter(vehicle => Number.isFinite(vehicle.lat) && Number.isFinite(vehicle.lng)).map(vehicle => ({
         type: 'Feature',
         properties: { color: vehicleColor(vehicle.status), bearing: vehicle.bearing || 0 },
         geometry: { type: 'Point', coordinates: [vehicle.lng, vehicle.lat] },
@@ -727,7 +748,7 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
   const activeIds = new Set()
   const animatingId = vehicleAnimation?.vehicleId ? `vehicle-${vehicleAnimation.vehicleId}` : null
 
-  vehicles.filter(v => v.lat != null && v.lng != null).forEach(vehicle => {
+  vehicles.filter(v => Number.isFinite(v.lat) && Number.isFinite(v.lng)).forEach(vehicle => {
     const id = `vehicle-${vehicle.id}`
     activeIds.add(id)
     const target = [vehicle.lng, vehicle.lat]
@@ -747,12 +768,13 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
 
     const from = marker.getLngLat()
     if (vehicleMotion === 'routed') {
-      animatePassengerFix(map, marker, vehicle, target, id, animationRef)
+      animatePassengerFix(map, marker, vehicle, target, id, animationRef.current)
       return
     }
     if (vehicleMotion === 'direct') {
       if (animationRef.current.has(id)) cancelAnimationFrame(animationRef.current.get(id))
       animationRef.current.delete(id)
+      marker.trackingMotion = null
       marker.setLngLat(target)
       if (Math.hypot(target[0] - from.lng, target[1] - from.lat) > 1e-5) {
         marker.setRotation(bearingBetween([from.lng, from.lat], target))
@@ -760,31 +782,19 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
       return
     }
 
-    const started = performance.now()
-    const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1200
     const fromArr = [from.lng, from.lat]
-    if (animationRef.current.has(id)) cancelAnimationFrame(animationRef.current.get(id))
-    animationRef.current.delete(id)
-    if (Math.hypot(target[0] - fromArr[0], target[1] - fromArr[1]) < 1e-8) return
     const path = telemetryPath(fromArr, target, map.__trackingRoute)
-    let rotation = marker.getRotation()
-
-    if (animationRef.current.has(id)) cancelAnimationFrame(animationRef.current.get(id))
-
-    const animate = now => {
-      const progress = duration ? Math.min(1, (now - started) / duration) : 1
-      const eased = progress * progress * (3 - 2 * progress)
-      const { position, bearing } = interpolatePath(path, eased)
-      marker.setLngLat(position)
-      if (bearing != null) {
-        rotation += headingDelta(rotation, bearing) * (progress === 1 ? 1 : .18)
-        marker.setRotation(rotation)
-      }
-      if (map.__followCamera && !map.__followPaused) map.jumpTo({ center: position })
-      if (progress < 1) animationRef.current.set(id, requestAnimationFrame(animate))
-      else animationRef.current.delete(id)
-    }
-    animationRef.current.set(id, requestAnimationFrame(animate))
+    const sourceTimestamp = vehicle.fixTimestamp ?? vehicle.updated_at ?? vehicle.created_at
+    const fixTimestamp = Number.isFinite(sourceTimestamp) ? sourceTimestamp
+      : typeof sourceTimestamp === 'string' ? Date.parse(sourceTimestamp) : undefined
+    animatePassengerFix(map, marker, {
+      ...vehicle,
+      fixTimestamp,
+      trackingKey: `${id}:smooth`,
+      trackingSnap: false,
+      trackingPath: path,
+      trackingDrawTrail: false,
+    }, target, id, animationRef.current)
   })
 
   markersRef.current.forEach((marker, id) => {
@@ -797,35 +807,50 @@ function syncMarkers(map, vehicles, markersRef, animationRef, vehicleAnimation, 
   })
 }
 
-function animateVehicleAlongPath(map, animation, markersRef, animationRef, followCamera = false) {
+function animateVehicleAlongPath(map, animation, markersRef, animationRef, telemetryFramesRef, restart = false) {
   if (animation?.key && animation.key === animationRef.animationKey) return
-  if (animationRef.current) cancelAnimationFrame(animationRef.current)
+  if (animationRef.current != null) cancelAnimationFrame(animationRef.current)
+  animationRef.current = null
   animationRef.animationKey = animation?.key || null
   if (!animation?.path?.length || !animation.vehicleId) return
 
   const markerId = `vehicle-${animation.vehicleId}`
   let marker = markersRef.current.get(markerId)
+  const existed = !!marker
   if (!marker) {
     const element = vehicleMarkerElement()
     element.style.setProperty('--pin-color', '#111111')
     marker = new maplibregl.Marker({ element, anchor: 'center', rotationAlignment: 'map' }).setLngLat(animation.path[0]).addTo(map)
     markersRef.current.set(markerId, marker)
   }
+  const telemetryFrames = telemetryFramesRef.current
+  if (telemetryFrames.has(markerId)) cancelAnimationFrame(telemetryFrames.get(markerId))
+  telemetryFrames.delete(markerId)
+  marker.trackingMotion = null
 
-  const path = animation.path.filter(point => Array.isArray(point) && point.length >= 2)
+  const path = animation.path.filter(point => Array.isArray(point) && point.length >= 2
+    && Number.isFinite(point[0]) && Number.isFinite(point[1]))
   if (path.length < 2) return
 
   const started = performance.now()
-  const startProgress = Math.max(0, Math.min(1, animation.startProgress || 0))
+  const current = marker.getLngLat().toArray()
+  const prependCurrent = existed && !restart && !animation.startProgress && haversine(current, path[0]) > 2
+  if (prependCurrent) path.unshift(current)
+  const route = buildRoute(path)
+  if (route.coords.length < 2 || route.length <= 0) return
+  const startProgress = prependCurrent ? 0 : Math.max(0, Math.min(1, animation.startProgress || 0))
   const duration = Math.max(3000, (animation.durationMs || 16000) * (1 - startProgress))
+  let lastFrame = started
 
   const frame = now => {
     const progress = startProgress + (1 - startProgress) * Math.min(1, (now - started) / duration)
-    const { position, bearing } = interpolatePath(path, progress)
+    const { position, bearing } = route.pointAtDistance(route.length * progress)
+    const dt = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000))
+    lastFrame = now
     marker.setLngLat(position)
-    if (bearing != null) marker.setRotation(marker.getRotation() + headingDelta(marker.getRotation(), bearing) * .18)
+    if (bearing != null && dt > 0) marker.setRotation(smoothHeading(marker.getRotation(), bearing, dt))
 
-    if (followCamera && map && !map.__followPaused) {
+    if (map.__followCamera && !map.__followPaused) {
       // Use jumpTo to avoid camera jitter.
       map.jumpTo({ center: position, zoom: Math.max(14, map.getZoom()) })
     }
@@ -835,38 +860,10 @@ function animateVehicleAlongPath(map, animation, markersRef, animationRef, follo
     } else {
       animationRef.current = null
       if (animation.loop) {
-        animateVehicleAlongPath(map, { ...animation, key: `${animation.key}_${Date.now()}` }, markersRef, animationRef, followCamera)
+        animationRef.animationKey = null
+        animateVehicleAlongPath(map, animation, markersRef, animationRef, telemetryFramesRef, true)
       }
     }
   }
   animationRef.current = requestAnimationFrame(frame)
-}
-
-function interpolatePath(path, progress) {
-  const segmentLengths = []
-  let totalLength = 0
-  for (let i = 1; i < path.length; i += 1) {
-    const dx = (path[i][0] - path[i - 1][0]) * Math.cos((path[i - 1][1] * Math.PI) / 180)
-    const dy = path[i][1] - path[i - 1][1]
-    const length = Math.hypot(dx, dy)
-    segmentLengths.push(length)
-    totalLength += length
-  }
-  if (!totalLength) return { position: path[0], bearing: null }
-
-  let distance = totalLength * progress
-  for (let i = 0; i < segmentLengths.length; i += 1) {
-    const segmentLength = segmentLengths[i]
-    if (distance <= segmentLength) {
-      const ratio = segmentLength ? distance / segmentLength : 0
-      const position = [
-        path[i][0] + (path[i + 1][0] - path[i][0]) * ratio,
-        path[i][1] + (path[i + 1][1] - path[i][1]) * ratio,
-      ]
-      const bearing = segmentLength > 1e-7 ? bearingBetween(path[i], path[i + 1]) : null
-      return { position, bearing }
-    }
-    distance -= segmentLength
-  }
-  return { position: path[path.length - 1], bearing: null }
 }
