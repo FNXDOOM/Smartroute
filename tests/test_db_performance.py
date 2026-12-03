@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from sqlalchemy import inspect
+import pytest
 
 from database import SessionLocal, build_engine_kwargs, create_db_tables, engine
 from models.demand_snapshot import DemandSnapshot
@@ -22,7 +23,7 @@ from routers.predict import predict_demand_heatmap
 from services.background_jobs import run_demand_refresh_job, run_simulate_ride_dispatch_job
 from services.clustering.h3_partitioner import get_h3_index
 from services.prediction import demand_model
-from utils.ride_scope import LIVE_MODE
+from utils.ride_scope import LIVE_MODE, PRESENTATION_DEMO_MODE
 from utils.ride_states import RIDE_ARRIVING, RIDE_ASSIGNED
 
 
@@ -207,27 +208,28 @@ def test_heatmap_ignores_snapshot_for_other_lookback_windows():
         db.close()
 
 
-def test_simulate_job_still_advances_accepted_private_ride():
+@pytest.mark.parametrize("mode", [LIVE_MODE, PRESENTATION_DEMO_MODE])
+def test_simulate_job_only_advances_presentation_private_ride(mode):
     db = SessionLocal()
     user = User(name="Sim Tester", email="sim.tester@example.com", password_hash="x", role="passenger")
     db.add(user)
     db.commit()
     db.refresh(user)
-    vehicle = Vehicle(license_plate="TEST-SIM-001", capacity=4, mode="live", status="active",
+    vehicle = Vehicle(license_plate="TEST-SIM-001", capacity=4, mode=mode, status="active",
                       driver_user_id=None, lat=12.97, lng=77.64)
     db.add(vehicle)
     db.commit()
     db.refresh(vehicle)
-    stop = VirtualStop(cluster_id=99001, mode="live", lat=12.97, lng=77.64, passenger_count=1)
+    stop = VirtualStop(cluster_id=99001, mode=mode, lat=12.97, lng=77.64, passenger_count=1)
     db.add(stop)
     db.commit()
     db.refresh(stop)
     ride = RideRequest(user_id=user.id, pickup_lat=12.97, pickup_lng=77.64, dest_lat=12.98, dest_lng=77.65,
-                       status=RIDE_ASSIGNED, mode=LIVE_MODE, is_shared=False, virtual_stop_id=stop.id)
+                       status=RIDE_ASSIGNED, mode=mode, is_shared=False, virtual_stop_id=stop.id)
     db.add(ride)
     db.commit()
     db.refresh(ride)
-    plan = RoutePlan(route_id="test-sim-route", vehicle_id=vehicle.id, status="solved", mode="live",
+    plan = RoutePlan(route_id="test-sim-route", vehicle_id=vehicle.id, status="solved", mode=mode,
                      depot_lat=12.97, depot_lng=77.64, route_metadata={"driver_accepted": True})
     db.add(plan)
     db.commit()
@@ -238,16 +240,16 @@ def test_simulate_job_still_advances_accepted_private_ride():
     db.commit()
     try:
         result = run_simulate_ride_dispatch_job(db, is_scheduled=False)
-        assert result["updates_count"] == 1
+        assert result["updates_count"] == (1 if mode == PRESENTATION_DEMO_MODE else 0)
         db.refresh(ride)
-        assert ride.status == RIDE_ARRIVING
+        assert ride.status == (RIDE_ARRIVING if mode == PRESENTATION_DEMO_MODE else RIDE_ASSIGNED)
 
         run_simulate_ride_dispatch_job(db, is_scheduled=False)
         run_simulate_ride_dispatch_job(db, is_scheduled=False)
         db.refresh(ride)
-        assert ride.status == "completed"
+        assert ride.status == ("completed" if mode == PRESENTATION_DEMO_MODE else RIDE_ASSIGNED)
         db.refresh(vehicle)
-        assert vehicle.status == "idle"
+        assert vehicle.status == ("idle" if mode == PRESENTATION_DEMO_MODE else "active")
         assert vehicle.assigned_route_id is None
     finally:
         db.query(Notification).filter(Notification.user_id == user.id).delete(synchronize_session=False)

@@ -542,11 +542,7 @@ def get_ride_vehicle(
             detail="Access denied to this ride request",
         )
 
-    route_plan = route_plan_serving_ride(db, ride)
-    if not route_plan:
-        return None
-
-    vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+    vehicle = _vehicle_serving_ride(db, ride)
     if not vehicle:
         return None
 
@@ -670,6 +666,8 @@ def _has_live_route(db: Session, ride: RideRequest) -> bool:
 
 def _vehicle_serving_ride(db: Session, ride: RideRequest) -> Optional[Vehicle]:
     """The vehicle whose live route carries this ride, or None if unrouted."""
+    if ride.assigned_vehicle_id:
+        return db.query(Vehicle).filter(Vehicle.id == ride.assigned_vehicle_id).first()
     route_plan = route_plan_serving_ride(db, ride)
     if not route_plan:
         return None
@@ -755,7 +753,7 @@ def update_ride_request_status(
     current_user: User = Depends(get_current_user),
 ):
     """Update ride status."""
-    ride = db.query(RideRequest).filter(RideRequest.id == ride_id).first()
+    ride = db.query(RideRequest).filter(RideRequest.id == ride_id).with_for_update().first()
     if not ride:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -778,6 +776,22 @@ def update_ride_request_status(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the driver assigned to this ride can update its status",
             )
+        if not ride.is_shared and status_update.status == RIDE_ASSIGNED:
+            query = db.query(Vehicle).filter(Vehicle.driver_user_id == current_user.id, Vehicle.mode == ride.mode)
+            if status_update.vehicle_id:
+                query = query.filter(Vehicle.id == status_update.vehicle_id)
+            vehicle = query.with_for_update().first()
+            if not vehicle or (serving_vehicle and vehicle.id != serving_vehicle.id):
+                raise HTTPException(status_code=409, detail="Select the vehicle assigned to this ride")
+            other = db.query(RideRequest.id).filter(
+                RideRequest.assigned_vehicle_id == vehicle.id,
+                RideRequest.id != ride.id,
+                RideRequest.status.in_([RIDE_ASSIGNED, RIDE_ARRIVING, RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS]),
+            ).first()
+            if other:
+                raise HTTPException(status_code=409, detail="Vehicle is already serving another ride")
+            ride.assigned_vehicle_id = vehicle.id
+            vehicle.status = VEHICLE_ACTIVE
 
     if ride.user_id == current_user.id and current_user.role == "passenger" and status_update.status != RIDE_CANCELLED:
         raise HTTPException(
@@ -797,6 +811,8 @@ def update_ride_request_status(
             detail=f"Invalid status. Must be one of: {', '.join(sorted(RIDE_STATUSES))}",
         )
     if status_update.status == old_status:
+        db.commit()
+        db.refresh(ride)
         return ride
     # The ladder only advances: a terminal ride is never rewritten (utils/ride_states.py).
     old_rank = RIDE_STATUSES.index(old_status) if old_status in RIDE_STATUSES else -1
@@ -805,6 +821,20 @@ def update_ride_request_status(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot change ride status from {old_status} to {status_update.status}",
         )
+    if current_user.role == "driver" and ride.mode == LIVE_MODE and not ride.is_shared:
+        allowed = {
+            RIDE_PENDING: {RIDE_ASSIGNED, RIDE_CANCELLED},
+            "clustered": {RIDE_ASSIGNED, RIDE_CANCELLED},
+            RIDE_ASSIGNED: {RIDE_ARRIVING, RIDE_CANCELLED},
+            RIDE_ARRIVING: {RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS, RIDE_CANCELLED},
+            RIDE_READY_FOR_PICKUP: {RIDE_IN_PROGRESS, RIDE_CANCELLED},
+            RIDE_IN_PROGRESS: {RIDE_COMPLETED},
+        }
+        if status_update.status not in allowed.get(old_status, set()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Cannot change ride status from {old_status} to {status_update.status}",
+            )
     if ride.is_shared and status_update.status in {
         RIDE_ARRIVING, RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS, RIDE_COMPLETED,
     }:
@@ -850,6 +880,10 @@ def update_ride_request_status(
     sync_carpool_from_status(ride)
     if status_update.status == RIDE_COMPLETED:
         _finalize_carpool_route_if_complete(db, ride)
+    if not ride.is_shared and status_update.status in {RIDE_COMPLETED, RIDE_CANCELLED} and ride.assigned_vehicle_id:
+        vehicle = db.query(Vehicle).filter(Vehicle.id == ride.assigned_vehicle_id).first()
+        if vehicle and not vehicle.assigned_route_id:
+            vehicle.status = VEHICLE_IDLE
     if current_user.role in ("admin", "driver") and status_update.status in (
         RIDE_ASSIGNED,
         RIDE_ARRIVING,

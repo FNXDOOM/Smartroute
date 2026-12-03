@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from database import SessionLocal
 from models.ride_request import RideRequest
 from models.user import User
-from routers.rides import update_ride_request_status
+from models.vehicle import Vehicle
+from routers.rides import get_ride_vehicle, update_ride_request_status
 from schemas.ride_request import RideRequestStatusUpdate
 from utils.ride_states import (
     RIDE_ASSIGNED,
@@ -120,14 +121,47 @@ def test_forward_moves_and_manual_dispatch_still_work():
         db.refresh(ride)
         assert ride.status == RIDE_ASSIGNED
 
-        # An unrouted private ride has no serving driver to compare against, so
-        # manual dispatch stays editable by any active driver.
+        # A driver cannot complete an unstarted ride.
         private = _ride(db, admin, RIDE_PENDING)
-        _patch(db, private, driver, RIDE_COMPLETED)
+        with pytest.raises(HTTPException) as refused:
+            _patch(db, private, driver, RIDE_COMPLETED)
+        assert refused.value.status_code == 409
         db.refresh(private)
-        assert private.status == RIDE_COMPLETED
+        assert private.status == RIDE_PENDING
     finally:
         _cleanup(db, [admin.id])
+        db.close()
+
+
+def test_driver_acceptance_binds_vehicle_and_only_driver_advances_ride():
+    db = SessionLocal()
+    rider = _user(db, RIDER_EMAIL)
+    driver = _user(db, DRIVER_EMAIL, role="driver")
+    other = _user(db, "status_guard_other_driver@example.com", role="driver")
+    vehicle = Vehicle(license_plate="STATUS-TEST-001", capacity=4, mode="live",
+                      status="idle", driver_user_id=driver.id)
+    db.add(vehicle)
+    db.commit()
+    try:
+        ride = _ride(db, rider, RIDE_PENDING)
+        update_ride_request_status(ride.id, RideRequestStatusUpdate(status=RIDE_ASSIGNED, vehicle_id=vehicle.id), db, driver)
+        db.refresh(ride)
+        assert ride.assigned_vehicle_id == vehicle.id
+        assert get_ride_vehicle(ride.id, db, rider).id == vehicle.id
+        with pytest.raises(HTTPException) as denied:
+            _patch(db, ride, other, "arriving")
+        assert denied.value.status_code == 403
+        with pytest.raises(HTTPException) as skipped:
+            _patch(db, ride, driver, RIDE_COMPLETED)
+        assert skipped.value.status_code == 409
+        for target in ("arriving", RIDE_IN_PROGRESS, RIDE_COMPLETED):
+            _patch(db, ride, driver, target)
+        db.refresh(vehicle)
+        assert vehicle.status == "idle"
+    finally:
+        _cleanup(db, [rider.id])
+        db.delete(vehicle)
+        db.commit()
         db.close()
 
 

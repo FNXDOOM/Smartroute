@@ -887,13 +887,14 @@ def simulate_rides_query(db: Session):
             RideRequest.status,
         )
     ).filter(
+        RideRequest.mode == PRESENTATION_DEMO_MODE,
         RideRequest.status.in_(RIDE_SERVING_STATUSES),
         RideRequest.virtual_stop_id.isnot(None),
     )
 
 
 def run_simulate_ride_dispatch_job(db: Session, is_scheduled: bool = True) -> Dict:
-    """Advance pipeline rides for live WS demo."""
+    """Advance presentation-demo rides only; live rides require driver actions."""
     with job_runs.running(db, "simulate_ride_dispatch", is_scheduled=is_scheduled) as job_run:
         active_rides = simulate_rides_query(db).all()
 

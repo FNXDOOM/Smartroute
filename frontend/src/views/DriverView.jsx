@@ -257,14 +257,9 @@ export default function DriverView({ user, view, setView, toast }) {
 
 // Accept ride: activate vehicle, notify passenger.
   const acceptRide = async (rideId) => {
-    if (myVehicle) {
-      try {
-        await vehiclesApi.update(myVehicle.id, { status: 'active' })
-        setMyVehicle((prev) => (prev ? { ...prev, status: 'active' } : prev))
-      } catch { /* accepting still proceeds without the vehicle flip */ }
-    }
     try {
-      await ridesApi.updateStatus(rideId, 'assigned')
+      await ridesApi.updateStatus(rideId, 'assigned', myVehicle?.id)
+      setMyVehicle((prev) => (prev ? { ...prev, status: 'active' } : prev))
       setRides((prev) => prev.map((r) => (r.id === rideId ? { ...r, status: 'assigned' } : r)))
       toast('success', `Ride #${rideId} accepted`, myVehicle ? `Passenger notified · ${myVehicle.license_plate} is on the way` : 'Passenger notified')
     } catch(e) { toast('error','Could not accept', apiErrorMessage(e, '')) }

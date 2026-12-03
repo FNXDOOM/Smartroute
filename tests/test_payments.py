@@ -63,6 +63,7 @@ def _build_lite_schema():
         Column("h3_index", String),
         Column("cluster_id", Integer),
         Column("virtual_stop_id", Integer),
+        Column("assigned_vehicle_id", Integer),
         Column("pickup_location", String),
         Column("destination_location", String),
         Column("request_time", DateTime, default=_utcnow),

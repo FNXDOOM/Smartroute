@@ -46,6 +46,7 @@ class RideRequest(Base):
     h3_index = Column(String, index=True, nullable=True)
     cluster_id = Column(Integer, nullable=True)
     virtual_stop_id = Column(Integer, ForeignKey("virtual_stops.id"), nullable=True)
+    assigned_vehicle_id = Column(Integer, ForeignKey("vehicles.id"), nullable=True, index=True)
     pickup_location = Column(PortableGeometry, nullable=True)
     destination_location = Column(PortableGeometry, nullable=True)
     # Python-side default: per-row timestamps.

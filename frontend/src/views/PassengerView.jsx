@@ -317,12 +317,17 @@ export default function PassengerView({ view, setView, toast }) {
         }
         // Vehicle lookup is optional: missing telemetry must not hide trip status or payment.
         const vehicle = await ridesApi.getVehicle(activeRideId)
-        if (!cancelled) setRideVehicle(previous => (
-          ROUTED_TRACKING && previous?.id === vehicle?.id && previous?.assigned_route_id === vehicle?.assigned_route_id
-            && Number.isFinite(previous?.fixTimestamp)
-            ? { ...vehicle, lat: previous.lat, lng: previous.lng, fixTimestamp: previous.fixTimestamp }
-            : vehicle
-        ))
+        if (!cancelled) setRideVehicle(previous => {
+          const sameVehicle = previous?.id === vehicle?.id && previous?.assigned_route_id === vehicle?.assigned_route_id
+          if (ROUTED_TRACKING && sameVehicle && Number.isFinite(previous?.fixTimestamp)) {
+            if (Date.now() - previous.fixTimestamp < 20_000) {
+              return { ...vehicle, lat: previous.lat, lng: previous.lng, fixTimestamp: previous.fixTimestamp }
+            }
+            const moved = vehicle.lat !== previous.lat || vehicle.lng !== previous.lng
+            return { ...vehicle, fixTimestamp: moved ? Date.now() : previous.fixTimestamp }
+          }
+          return vehicle
+        })
       } catch (error) { void error }
       finally { inFlight = false }
     }

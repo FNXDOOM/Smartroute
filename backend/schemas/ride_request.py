@@ -23,6 +23,7 @@ class RideRequestCreate(RideRequestBase):
 
 class RideRequestStatusUpdate(BaseModel):
     status: str = Field(..., max_length=30, description="pending | clustered | assigned | arriving | ready_for_pickup | in_progress | completed | cancelled")
+    vehicle_id: Optional[int] = Field(None, gt=0)
 
 
 class RideRequestResponse(RideRequestBase):
@@ -34,6 +35,7 @@ class RideRequestResponse(RideRequestBase):
     h3_index: Optional[str] = None
     cluster_id: Optional[int] = None
     virtual_stop_id: Optional[int] = None
+    assigned_vehicle_id: Optional[int] = None
     # Fine per-rider carpool stage (see utils/carpool_status.py), null for private rides; additive, so clients reading only ``status`` are unaffected.
     carpool_status: Optional[str] = None
     request_time: Optional[datetime] = None
