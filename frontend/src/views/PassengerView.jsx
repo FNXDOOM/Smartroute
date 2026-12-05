@@ -34,6 +34,8 @@ const RIDE_TIERS = [
 
 const RIDE_STAGES = ['pending', 'clustered', 'assigned', 'arriving', 'in_progress', 'completed']
 const RIDE_STAGE_LABELS = { pending: 'Requested', clustered: 'Clustered', assigned: 'Assigned', arriving: 'Arriving', ready_for_pickup: 'At pickup', in_progress: 'In transit', completed: 'Delivered' }
+const DEFAULT_MAP_CENTER = [12.9784, 77.6408]
+const EMPTY_ROUTE_GEOMETRY = []
 
 function rideStageLabel(ride, status = ride.status) {
   if (status === 'pending' && ride.is_shared) return 'Finding riders'
@@ -52,8 +54,9 @@ export default function PassengerView({ view, setView, toast }) {
   const [viewingRide, setViewingRide] = useState(null)
   const [rideVehicle, setRideVehicle] = useState(null)
   const [vehicles, setVehicles] = useState([])
-  const [pickupPoint, setPickupPoint] = useState({ lat:12.9784, lng:77.6408, label:'Current location' })
+  const [pickupPoint, setPickupPoint] = useState(null)
   const [destinationPoint, setDestinationPoint] = useState(null)
+  const [routePreview, setRoutePreview] = useState(null)
   const [routeGeometry, setRouteGeometry] = useState([])
   const [routeEstimate, setRouteEstimate] = useState(null)
   const [pickupWalkMeters, setPickupWalkMeters] = useState(null)
@@ -74,7 +77,6 @@ export default function PassengerView({ view, setView, toast }) {
   const pollRef = useRef(null)
   const dismissTimeoutRef = useRef(null)
   const gpsWatchRef = useRef(null)
-  const gpsReverseDoneRef = useRef(false)
   const { getToken } = useAuth()
 
   const handleTrackingMessage = useCallback((message) => {
@@ -96,19 +98,26 @@ export default function PassengerView({ view, setView, toast }) {
 
   useWebSocket(createTrackingWS, getToken, handleTrackingMessage, true)
 
-  useEffect(() => () => {
-    if (gpsWatchRef.current !== null) navigator.geolocation?.clearWatch(gpsWatchRef.current)
+  const stopGpsWatch = useCallback(() => {
+    if (gpsWatchRef.current === null) return
+    navigator.geolocation.clearWatch(gpsWatchRef.current)
+    gpsWatchRef.current = null
   }, [])
+  useEffect(() => stopGpsWatch, [stopGpsWatch])
 
   useEffect(() => {
     const query = suggestionField === 'pickup' ? pickup : dest
     if (!suggestionField || query.trim().length < 3) return
+    let cancelled = false
     const timer = window.setTimeout(() => {
       geocodeApi.suggest(query.trim(), gpsActive ? pickupPoint : undefined)
-        .then(results => setSuggestions(results))
-        .catch(() => setSuggestions([]))
+        .then(results => { if (!cancelled) setSuggestions(results) })
+        .catch(() => { if (!cancelled) setSuggestions([]) })
     }, 350)
-    return () => window.clearTimeout(timer)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [pickup, dest, suggestionField, gpsActive, pickupPoint])
 
   const useCurrentLocation = () => {
@@ -116,61 +125,55 @@ export default function PassengerView({ view, setView, toast }) {
       setLocationError('GPS is not available in this browser.')
       return
     }
+    stopGpsWatch()
     setGpsLoading(true)
     setLocationError('')
-    gpsReverseDoneRef.current = false
+    let reverseRequested = false
+    let pickupLabel = 'Current location'
     const onPosition = (position) => {
+      if (gpsWatchRef.current !== watchId) return
       const { latitude, longitude } = position.coords
-      setPickupPoint({ lat: latitude, lng: longitude, label:'Current location' })
-      if (!gpsReverseDoneRef.current) {
-        gpsReverseDoneRef.current = true
-        geocodeApi.reverse(latitude, longitude).then(point => {
-          setPickupPoint(point)
-          setPickup(point.label)
+      setPickupPoint({ lat: latitude, lng: longitude })
+      if (!reverseRequested) {
+        reverseRequested = true
+        geocodeApi.reverse(latitude, longitude).then(({ label }) => {
+          if (gpsWatchRef.current !== watchId) return
+          pickupLabel = label || pickupLabel
+          setPickup(pickupLabel)
         }).catch(() => {
+          if (gpsWatchRef.current !== watchId) return
           setGpsActive(false)
           setLocationError('SmartRoute currently operates only in India.')
         })
       }
-      setPickup('Current location')
+      setPickup(pickupLabel)
       setGpsActive(true)
       setPickupConfirmed(true)
       setSuggestionField(null)
       setGpsLoading(false)
     }
     const onError = (error) => {
+      if (gpsWatchRef.current !== watchId) return
       setGpsActive(false)
       setGpsLoading(false)
       setLocationError(error?.code === 1 ? 'Location permission was denied.' : 'Unable to determine your current location.')
     }
-    navigator.geolocation.getCurrentPosition(onPosition, onError, { enableHighAccuracy: true, timeout: 8000, maximumAge: 10000 })
-    if (gpsWatchRef.current !== null) navigator.geolocation.clearWatch(gpsWatchRef.current)
-    gpsWatchRef.current = navigator.geolocation.watchPosition(onPosition, onError, { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 })
+    const watchId = navigator.geolocation.watchPosition(onPosition, onError, { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 })
+    gpsWatchRef.current = watchId
   }
 
   const chooseSuggestion = (field, point) => {
     if (field === 'pickup') {
+      stopGpsWatch()
       setPickupPoint(point)
       setPickup(point.label)
       setPickupConfirmed(true)
       setGpsActive(false)
-      // Stop the GPS watch or the next fix overwrites the chosen pickup.
-      if (gpsWatchRef.current !== null) {
-        navigator.geolocation.clearWatch(gpsWatchRef.current)
-        gpsWatchRef.current = null
-      }
+      setGpsLoading(false)
     } else {
       setDestinationPoint(point)
       setDest(point.label)
       setDestinationConfirmed(true)
-      if (pickupPoint) {
-        routingApi.route(pickupPoint, point, { traffic: trafficRouting })
-          .then(route => {
-            setRouteEstimate(route)
-            if (route?.geometry?.length > 1) setRouteGeometry(route.geometry)
-          })
-          .catch(() => {})
-      }
     }
     setSuggestionField(null)
     setSuggestions([])
@@ -195,9 +198,9 @@ export default function PassengerView({ view, setView, toast }) {
   const choosePickupOnMap = async (lat, lng) => {
     setMapPickupLoading(true)
     setLocationError('')
-    setRouteGeometry([])
-    setRouteEstimate(null)
+    stopGpsWatch()
     setGpsActive(false)
+    setGpsLoading(false)
     setPickupConfirmed(false)
     const fallback = { lat, lng, label: `Map location (${lat.toFixed(5)}, ${lng.toFixed(5)})` }
     try {
@@ -242,6 +245,35 @@ export default function PassengerView({ view, setView, toast }) {
   const activePickupLng = activeRide?.pickup_lng
   const activeDestinationLat = activeRide?.dest_lat
   const activeDestinationLng = activeRide?.dest_lng
+
+  const pickupLat = pickupPoint?.lat
+  const pickupLng = pickupPoint?.lng
+  const destinationLat = destinationPoint?.lat
+  const destinationLng = destinationPoint?.lng
+  const previewRequest = useMemo(() => {
+    if (activeRideId || !pickupConfirmed || !destinationConfirmed) return null
+    return {
+      from: { lat: pickupLat, lng: pickupLng },
+      to: { lat: destinationLat, lng: destinationLng },
+      traffic: trafficRouting,
+    }
+  }, [activeRideId, pickupConfirmed, destinationConfirmed, pickupLat, pickupLng, destinationLat, destinationLng, trafficRouting])
+
+  useEffect(() => {
+    if (!previewRequest) return undefined
+    let cancelled = false
+    const { from, to, traffic } = previewRequest
+    routingApi.route(from, to, { traffic })
+      .then(route => {
+        if (!cancelled) setRoutePreview({ request: previewRequest, route })
+      })
+      .catch(() => { /* A failed preview leaves booking validation available. */ })
+    return () => { cancelled = true }
+  }, [previewRequest])
+
+  const previewEstimate = routePreview?.request === previewRequest ? routePreview.route : null
+  const displayedEstimate = activeRide ? routeEstimate : previewEstimate
+  const displayedGeometry = activeRide ? routeGeometry : previewEstimate?.geometry ?? EMPTY_ROUTE_GEOMETRY
 
   useEffect(() => {
     if (!activeRideId) return undefined
@@ -388,7 +420,7 @@ export default function PassengerView({ view, setView, toast }) {
 
   const handleBook = async () => {
     if (!dest.trim()) { toast('warning','Enter a destination'); return }
-    if (!pickupConfirmed) { toast('warning','Choose a pickup suggestion or use GPS'); return }
+    if (!pickupConfirmed || !pickupPoint) { toast('warning','Choose a pickup suggestion or use GPS'); return }
     if (!destinationConfirmed || !destinationPoint) { toast('warning','Choose a destination suggestion'); return }
     setBooking(true)
     const tier = RIDE_TIERS.find(t=>t.id===selected)
@@ -397,8 +429,6 @@ export default function PassengerView({ view, setView, toast }) {
       const resolvedPickup = pickupPoint
       const resolvedDestination = destinationPoint
       const route = await routingApi.route(resolvedPickup, resolvedDestination, { traffic: trafficRouting })
-      setRouteEstimate(route)
-      if (route?.geometry?.length > 1) setRouteGeometry(route.geometry)
       setLocationError('')
       const ride = await ridesApi.create({
         pickup_lat: resolvedPickup.lat, pickup_lng: resolvedPickup.lng,
@@ -410,6 +440,8 @@ export default function PassengerView({ view, setView, toast }) {
         is_shared: sharedRide,
       })
       if (dismissTimeoutRef.current) { clearTimeout(dismissTimeoutRef.current); dismissTimeoutRef.current = null }
+      setRouteEstimate(route)
+      setRouteGeometry(route?.geometry?.length > 1 ? route.geometry : EMPTY_ROUTE_GEOMETRY)
       setPickupWalkMeters(null)
       setActiveRide(ride)
       setTrips(prev => [ride, ...prev.filter(t => t.id !== ride.id)])
@@ -450,8 +482,8 @@ export default function PassengerView({ view, setView, toast }) {
     setView('trip-detail')
   }, [setView])
 
-  const pickupCoords = { lat: pickupPoint.lat, lng: pickupPoint.lng, label: pickup || 'Current location' }
-  const destCoords = destinationPoint || null
+  const pickupCoords = pickupConfirmed ? { ...pickupPoint, label: pickup } : null
+  const destCoords = destinationConfirmed ? destinationPoint : null
   const mapVehicle = rideVehicle
   const displayVehicle = mapVehicle || null
   const isRideActive = !!activeRide && !['completed', 'cancelled'].includes(activeRide.status)
@@ -523,19 +555,18 @@ export default function PassengerView({ view, setView, toast }) {
     return null
   }, [isRideActive, rideVehicle, hasLiveGpsMotion, activeRide, pickupStopCoords, approachRoute, routeGeometry, routeEstimate])
 
+  const ambientCenterLat = mapPickup?.lat ?? DEFAULT_MAP_CENTER[0]
+  const ambientCenterLng = mapPickup?.lng ?? DEFAULT_MAP_CENTER[1]
   const ambientHomeFleet = useMemo(() => {
     if (isRideActive && rideVehicle) return null
-    const targetCenter = activeRide
-      ? [activeRide.pickup_lat, activeRide.pickup_lng]
-      : [mapPickup.lat, mapPickup.lng]
     return {
       enabled: true,
-      center: targetCenter,
+      center: [ambientCenterLat, ambientCenterLng],
       count: 7,
       preferredKind: tierVehicleKind(activeRide?.ride_option_id || selected),
       keyPrefix: activeRide ? `searching-${activeRide.id}` : 'home',
     }
-  }, [isRideActive, rideVehicle, activeRide, mapPickup.lat, mapPickup.lng, selected])
+  }, [isRideActive, rideVehicle, activeRide, ambientCenterLat, ambientCenterLng, selected])
 
   const effectiveDisplayVehicle = useMemo(() => {
     if (!displayVehicle) return null
@@ -573,11 +604,10 @@ export default function PassengerView({ view, setView, toast }) {
     )
   }
 
-  const mapCenter = activeRide
-    ? [(activeRide.pickup_lat + activeRide.dest_lat) / 2, (activeRide.pickup_lng + activeRide.dest_lng) / 2]
-    : destinationPoint
-    ? [(pickupPoint.lat + destinationPoint.lat) / 2, (pickupPoint.lng + destinationPoint.lng) / 2]
-    : (gpsActive || !!pickup.trim()) ? [pickupPoint.lat, pickupPoint.lng] : [12.9784, 77.6408]
+  const mapFocus = mapPickup || mapDestination
+  const mapCenter = mapPickup && mapDestination
+    ? [(mapPickup.lat + mapDestination.lat) / 2, (mapPickup.lng + mapDestination.lng) / 2]
+    : mapFocus ? [mapFocus.lat, mapFocus.lng] : DEFAULT_MAP_CENTER
 
   const activeStageIndex = activeRide ? RIDE_STAGES.indexOf(activeRide.status === 'ready_for_pickup' ? 'arriving' : activeRide.status) : -1
   const activeProgress = activeRide ? Math.max(0, Math.min(100, ((activeStageIndex + 1) / RIDE_STAGES.length) * 100)) : 0
@@ -708,7 +738,16 @@ export default function PassengerView({ view, setView, toast }) {
                   value={pickup}
                   onFocus={() => setSuggestionField('pickup')}
                   onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void searchLocation('pickup') } }}
-                  onChange={e => { setPickup(e.target.value); setSuggestions([]); setPickupConfirmed(false); setGpsActive(false); setMapPickupMode(false) }}
+                  onChange={e => {
+                    stopGpsWatch()
+                    setPickup(e.target.value)
+                    setSuggestions([])
+                    setSuggestionField('pickup')
+                    setPickupConfirmed(false)
+                    setGpsActive(false)
+                    setGpsLoading(false)
+                    setMapPickupMode(false)
+                  }}
                   placeholder="Pickup location"
                   className="h-[50px] border-0 bg-transparent px-0 shadow-none hover:border-transparent focus-visible:border-transparent focus-visible:ring-0"
                   autoComplete="off"
@@ -736,7 +775,13 @@ export default function PassengerView({ view, setView, toast }) {
                   value={dest}
                   onFocus={() => setSuggestionField('destination')}
                   onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void searchLocation('destination') } }}
-                  onChange={e => { setDest(e.target.value); setSuggestions([]); setDestinationConfirmed(false); setDestinationPoint(null); setRouteGeometry([]); setRouteEstimate(null) }}
+                  onChange={e => {
+                    setDest(e.target.value)
+                    setSuggestions([])
+                    setSuggestionField('destination')
+                    setDestinationConfirmed(false)
+                    setDestinationPoint(null)
+                  }}
                   placeholder="Where to?"
                   className="h-[50px] border-0 bg-transparent px-0 shadow-none hover:border-transparent focus-visible:border-transparent focus-visible:ring-0"
                   autoComplete="off"
@@ -748,10 +793,10 @@ export default function PassengerView({ view, setView, toast }) {
             )}
           </div>
 
-          {routeEstimate && (
+          {displayedEstimate && (
             <div className="flex items-center justify-between rounded-xl border border-[#E2E2E2] bg-[#F6F6F6] px-4 py-3 text-[13px] dark:border-[#333333] dark:bg-[#2A2A2A]">
               <span className="flex items-center gap-2 text-[#545454] dark:text-[#AFAFAF]"><Clock className="h-4 w-4" /> Route estimate</span>
-              <strong className="tabular-nums text-black dark:text-white">{(routeEstimate.distanceMeters / 1000).toFixed(1)} km · {Math.max(1, Math.round(routeEstimate.durationSeconds / 60))} min</strong>
+              <strong className="tabular-nums text-black dark:text-white">{(displayedEstimate.distanceMeters / 1000).toFixed(1)} km · {Math.max(1, Math.round(displayedEstimate.durationSeconds / 60))} min</strong>
             </div>
           )}
 
@@ -862,14 +907,14 @@ export default function PassengerView({ view, setView, toast }) {
             height="100%"
             pickup={mapPickup}
             destination={mapDestination}
-            routeGeometry={routeGeometry}
+            routeGeometry={displayedGeometry}
             vehicles={activeRide ? (isRideActive && trackedMapVehicle ? [trackedMapVehicle] : []) : vehicles.filter(v => v.status !== 'offline')}
             vehicleAnimation={fallbackVehicleAnimation}
             ambientFleet={ambientHomeFleet}
             vehicleMotion={ROUTED_TRACKING && isRideActive && hasLiveGpsMotion ? 'routed' : 'smooth'}
             followCamera={activeRide?.status === 'in_progress'}
             pickupPulse={mapPickupPulse}
-            onMapClick={mapPickupMode ? choosePickupOnMap : undefined}
+            onMapClick={mapPickupMode && !mapPickupLoading ? choosePickupOnMap : undefined}
             style={{ borderRadius: 0 }}
           />
         </div>
@@ -897,12 +942,12 @@ export default function PassengerView({ view, setView, toast }) {
             ]}
           />
         </div>
-        {routeEstimate && (
+        {displayedEstimate && (
           <Card className="absolute bottom-4 right-4 z-10 border-[#E2E2E2] bg-white shadow-[0_2px_8px_rgba(0,0,0,0.08)]">
             <CardContent className="mob-data flex items-center gap-2 px-3.5 py-2.5 text-[13px]">
               <Navigation className="h-4 w-4 text-black" />
-              <strong className="tabular-nums">{(routeEstimate.distanceMeters / 1000).toFixed(1)} km</strong>
-              <span className="text-[#6B6B6B]">· {Math.max(1, Math.round(routeEstimate.durationSeconds / 60))} min</span>
+              <strong className="tabular-nums">{(displayedEstimate.distanceMeters / 1000).toFixed(1)} km</strong>
+              <span className="text-[#6B6B6B]">· {Math.max(1, Math.round(displayedEstimate.durationSeconds / 60))} min</span>
             </CardContent>
           </Card>
         )}
