@@ -1,7 +1,7 @@
 # SmartRoute AI
 
-[![CI](https://github.com/FNXDOOM/Smartroute/actions/workflows/ci-cd.yml/badge.svg?branch=main)](https://github.com/FNXDOOM/Smartroute/actions/workflows/ci-cd.yml)
-[![License](https://img.shields.io/github/license/FNXDOOM/Smartroute)](LICENSE)
+[![CI](https://github.com/FNXDOOM/Smartroute_Finalyr/actions/workflows/ci-cd.yml/badge.svg?branch=main)](https://github.com/FNXDOOM/Smartroute_Finalyr/actions/workflows/ci-cd.yml)
+[![License](https://img.shields.io/github/license/FNXDOOM/Smartroute_Finalyr)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 
 SmartRoute AI is a shared-ride dispatch platform for Bengaluru. It clusters nearby
@@ -12,8 +12,8 @@ combined pickup-and-delivery route per vehicle before a driver accepts the run.
 
 - **Shared-ride matching** — HDBSCAN on H3 cells plus a corridor pass, with a
   150 m pickup-walk limit.
-- **Route optimisation** — OR-Tools pickup-and-delivery and Hungarian vehicle
-  assignment, solved before dispatch.
+- **Route optimisation** — pickup-and-delivery planning and vehicle assignment
+  before dispatch.
 - **Live operations** — driver carpool workflow, JWT-authenticated WebSockets,
   notifications, analytics and job monitoring.
 - **Platform** — Clerk for web, local JWT for mobile, Razorpay payments, and an
@@ -28,7 +28,8 @@ flowchart LR
   api --> db[(PostgreSQL + PostGIS)]
   worker[Worker] --> db
   api --> maps[Stadia Maps / OSMnx]
-  api --> solver[HDBSCAN / OR-Tools]
+  worker --> solver[Matching / route planning]
+  worker --> maps
   api -. WebSocket .-> client
 ```
 
@@ -160,7 +161,7 @@ SHARED_RIDE_SOLVER_TIME_LIMIT_SECONDS=1 \
 python -m pytest tests/ -q
 ```
 
-The suite has 147 tests and refuses outbound sockets and hosted database URLs.
+The backend suite refuses outbound sockets and hosted database URLs by default.
 Override only when intentional: `TEST_ALLOW_NETWORK=1`, `TEST_DB_ALLOW_REMOTE=1`.
 On Windows, use `py` instead of `python`.
 
@@ -169,6 +170,7 @@ Frontend verification:
 ```bash
 cd frontend
 npm run lint
+node --test
 npm run build
 ```
 
@@ -195,7 +197,7 @@ ports bind to `127.0.0.1`; on EC2 use
 ## Security
 
 - Report vulnerabilities privately via
-  [GitHub Security Advisories](https://github.com/FNXDOOM/Smartroute/security/advisories/new).
+  [GitHub Security Advisories](https://github.com/FNXDOOM/Smartroute_Finalyr/security/advisories/new).
 - Never commit `.env` files or provider secrets; keep server secrets server-side.
 - Production CORS accepts only configured HTTPS origins, and roles are read from
   the database.

@@ -32,7 +32,7 @@
 │                                                              │
 │  ┌───────────────────────────────────────────────────────┐  │
 │  │              Background Job Scheduler                 │  │
-│  │  cluster(60s)  demand(300s)  rebalance(300s)  sim(5s) │  │
+│  │  dispatch(5s default)  demand(300s)  rebalance(300s)  │  │
 │  └───────────────────────────────────────────────────────┘  │
 │                                                              │
 │  ┌───────────────────────────────────────────────────────┐  │
@@ -49,7 +49,7 @@
 
 ## Frontend Mapping
 
-The web application uses MapLibre GL with a Stadia-only vector style served through the authenticated FastAPI proxy. There is no tile fallback.
+The web application uses MapLibre GL with a Stadia vector style served through the authenticated FastAPI proxy. When WebGL is unavailable, it uses a Leaflet raster map through the same proxy.
 
 Map data flows through the FastAPI backend (all require Clerk JWT; all geo endpoints reject points outside India via `is_india_location`):
 
@@ -83,7 +83,7 @@ This is the full lifecycle of a passenger ride from request to completion.
    H3 index computed from pickup coords
    Notification fired → passenger
 
-2. CLUSTERING (every 60s auto, or manual POST /cluster/run)
+2. CLUSTERING (part of automatic dispatch every 5s by default, or manual POST /jobs/run/clustering)
         │
         ▼
    Fetch all pending rides
@@ -93,36 +93,29 @@ This is the full lifecycle of a passenger ride from request to completion.
    → groups rides by hexagonal cell (resolution 9)
         │
         ▼
-   Global corridor search across neighboring H3 cells
-   → finds compatible pickup-to-destination corridors beyond a single cell
-   → enforces the 150m maximum rider walk distance
+   HDBSCAN Clusterer (cell and neighboring cells)
+   → proposes nearby riders; a corridor pass considers remaining candidates
+   → shared road itineraries must satisfy each rider's detour limits
         │
         ▼
-   HDBSCAN Clusterer (per H3 bucket)
-   → performs the first-pass grouping of nearby passengers within each cell
-   → noise points (isolated riders) marked with label -1
+   For each compatible pool:
+     Create one exact pickup stop per rider under a shared cluster ID
         │
         ▼
-   For each cluster:
-     K-Medoids → picks best pickup point among cluster members
-     OSMnx     → downloads road graph around centroid (2.5km radius)
-     snap_to_road → moves pickup point to nearest drivable road node
-        │
-        ▼
-   VirtualStop saved (snapped lat/lng, cluster_id, passenger_count)
+   VirtualStop saved (pickup lat/lng, cluster_id, passenger_count)
    RideRequests updated (status = "clustered", virtual_stop_id set)
    ClusterRun saved (audit record with cluster_summary JSON)
 
-3. ROUTE OPTIMIZATION (manual POST /route/optimize, or POST /jobs/run/auto-dispatch)
+3. ROUTE OPTIMIZATION (automatic dispatch, manual POST /route/optimize, or POST /jobs/run/auto-dispatch)
          │
          ▼
     Select vehicle_ids + virtual_stop_ids (live scope; drivers are scoped to their own driver_user_id vehicles)
          │
          ▼
-    Build distance matrix — 3-tier cascade in vrp_solver.py:
+    Build verified road distances:
       1) Stadia road matrix (chunked past the 25x25 cap, blocks cached by coordinate)
       2) local OSM road graph (Dijkstra over build_road_graph radius)
-      3) haversine fallback (always available)
+      If verified road distances are unavailable, do not assign an unverified passenger route.
          │
          ▼
     OR-Tools shared-ride routing (both called through shared_route_builder.py):

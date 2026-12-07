@@ -35,7 +35,10 @@ buckets = partition_requests(ride_requests, resolution=9)
 **Library:** `hdbscan` (falls back to `sklearn.DBSCAN`)
 
 ### What it does
-Groups passengers within each H3 bucket by geographic proximity. Passengers who are close enough to share a single pickup stop are placed in the same cluster. Passengers too isolated to cluster are labeled as noise (`-1`).
+Proposes groups by pickup proximity across an H3 bucket and its neighbors.
+Road-detour checks determine whether those riders can actually share a route.
+Riders too isolated to cluster receive a noise label (`-1`), and the corridor
+pass may still consider unmatched riders.
 
 ### Why HDBSCAN over K-means
 - K-means requires knowing the number of clusters upfront — we don't know how many groups will form
@@ -47,11 +50,14 @@ Groups passengers within each H3 bucket by geographic proximity. Passengers who 
 hdbscan.HDBSCAN(
     min_cluster_size=2,           # minimum passengers to form a cluster
     metric="haversine",           # great-circle distance, not Euclidean
-    cluster_selection_epsilon=50/6_371_000  # ~50m in radians
+    min_samples=1,
+    cluster_selection_epsilon=300/6_371_000,
+    cluster_selection_method="leaf"
 )
 ```
 
-The `cluster_selection_epsilon` (50m) means clusters within 50m of each other may be merged. This prevents one street corner generating 5 separate stops.
+The epsilon is 300 m in radians; it is a clustering parameter, not a guarantee
+that riders can share a trip or a maximum walking distance.
 
 ### Coordinate handling
 Coordinates are passed as radians to the haversine metric:
@@ -90,9 +96,9 @@ kmedoids.fit(coords)
 stop_lat, stop_lng = coords[kmedoids.medoid_indices_[0]]
 ```
 
-`n_stops=1` per initial pickup cluster. The later corridor/PDP stage may retain
-separate pickup stops for individual riders when they are within the 150 m walk
-limit but do not share the exact same curb location.
+The current automatic shared-dispatch path creates a separate exact pickup stop
+per rider under the same cluster ID. This helper also supports other stop
+generation paths; it should not be read as the default shared-dispatch flow.
 
 ### Fallback
 If `sklearn_extra` is unavailable, falls back to geometric centroid (`coords.mean(axis=0)`).

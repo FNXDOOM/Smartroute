@@ -39,8 +39,7 @@ existing insertion evaluator.
 - PDP supports ordered intermediate pickups/drop-offs, separate rider states,
   and signed capacity across route segments. It does not model individual
   maximum delay, pickup windows, or road-travel-time insertion budgets.
-- Matching uses geometric corridor/destination filters before PDP and checks
-  directed road distances when a matrix is available. The 7,000 m destination
+- Matching checks directed road distances for shared itineraries. The 7,000 m destination
   gate that skipped road checks for distant corridors (production rides 35/36)
   was removed from new-pool matching and pre-acceptance insertion.
 - Feasible orders allow interleaved pickup/drop-off chains with genuine shared
@@ -99,6 +98,9 @@ existing insertion evaluator.
 - Private-ride completion closes its plan and releases the reservation.
 - Automatic dispatch plans each verified pool independently with a bounded
   stop-order search. Map geometry loads on demand.
+- For consecutive pickup waypoints at the exact same coordinates, departure
+  waits until the other riders at that pickup have boarded or cancelled.
+  Boarding and actual departure are separate passenger-visible stages.
 - Job summaries report `clustering_duration_ms` separately from
   `route_planning_duration_ms`, plus eligible `idle_vehicles` and
   `unassigned_clustered_rides` after planning. Matrix HTTP 403 triggers a
