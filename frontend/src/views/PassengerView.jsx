@@ -78,8 +78,7 @@ export default function PassengerView({ view, setView, toast }) {
   const [geocoding, setGeocoding] = useState(false)
   const [gpsActive, setGpsActive] = useState(false)
   const [gpsLoading, setGpsLoading] = useState(false)
-  const [mapPickupMode, setMapPickupMode] = useState(false)
-  const [mapPickupLoading, setMapPickupLoading] = useState(false)
+  const [mapPick, setMapPick] = useState(null)
   const [trafficRouting, setTrafficRouting] = useState(false)
   const [sharedRide, setSharedRide] = useState(false)
   const [approachRoute, setApproachRoute] = useState(null)
@@ -87,6 +86,7 @@ export default function PassengerView({ view, setView, toast }) {
   const pollRef = useRef(null)
   const dismissTimeoutRef = useRef(null)
   const gpsWatchRef = useRef(null)
+  const mapPickRef = useRef(null)
   const { getToken } = useAuth()
 
   const handleTrackingMessage = useCallback((message) => {
@@ -114,6 +114,7 @@ export default function PassengerView({ view, setView, toast }) {
     gpsWatchRef.current = null
   }, [])
   useEffect(() => stopGpsWatch, [stopGpsWatch])
+  useEffect(() => () => { mapPickRef.current = null }, [])
 
   useEffect(() => {
     const query = suggestionField === 'pickup' ? pickup : dest
@@ -130,11 +131,24 @@ export default function PassengerView({ view, setView, toast }) {
     }
   }, [pickup, dest, suggestionField, gpsActive, pickupPoint])
 
+  const updateMapPick = (pick) => {
+    mapPickRef.current = pick
+    setMapPick(pick)
+  }
+
+  const toggleMapPick = (field) => {
+    updateMapPick(mapPick?.field === field ? null : { field, pending: false })
+    setSuggestionField(null)
+    setSuggestions([])
+    setLocationError('')
+  }
+
   const useCurrentLocation = () => {
     if (!navigator.geolocation) {
       setLocationError('GPS is not available in this browser.')
       return
     }
+    if (mapPickRef.current?.field === 'pickup') updateMapPick(null)
     stopGpsWatch()
     setGpsLoading(true)
     setLocationError('')
@@ -172,7 +186,8 @@ export default function PassengerView({ view, setView, toast }) {
     gpsWatchRef.current = watchId
   }
 
-  const chooseSuggestion = (field, point) => {
+  const selectLocation = (field, point) => {
+    if (mapPickRef.current?.field === field) updateMapPick(null)
     if (field === 'pickup') {
       stopGpsWatch()
       setPickupPoint(point)
@@ -192,12 +207,13 @@ export default function PassengerView({ view, setView, toast }) {
 
   const searchLocation = async (field) => {
     const query = field === 'pickup' ? pickup : dest
-    if (!query.trim()) return
+    if (!query.trim() || geocoding) return
+    if (mapPickRef.current?.field === field) updateMapPick(null)
     setGeocoding(true)
     setLocationError('')
     try {
       const point = await geocodeApi.search(query.trim())
-      chooseSuggestion(field, point)
+      selectLocation(field, point)
     } catch (error) {
       setLocationError(apiErrorMessage(error, error?.message) || 'Location not found')
     } finally {
@@ -205,33 +221,40 @@ export default function PassengerView({ view, setView, toast }) {
     }
   }
 
-  const choosePickupOnMap = async (lat, lng) => {
-    setMapPickupLoading(true)
+  const chooseLocationOnMap = async (lat, lng) => {
+    const pick = mapPickRef.current
+    if (!pick || pick.pending) return
+    const request = { field: pick.field, pending: true }
+    updateMapPick(request)
     setLocationError('')
-    stopGpsWatch()
-    setGpsActive(false)
-    setGpsLoading(false)
-    setPickupConfirmed(false)
+
     const fallback = { lat, lng, label: `Map location (${lat.toFixed(5)}, ${lng.toFixed(5)})` }
-    try {
-      const snapped = await geocodeApi.nearestRoad(lat, lng)
-      const point = await geocodeApi.reverse(snapped.lat, snapped.lng)
-      setPickupPoint({ ...point, lat: snapped.lat, lng: snapped.lng })
-      setPickup(point.label || fallback.label)
-    } catch {
+    let point
+    if (pick.field === 'pickup') {
       try {
-        const point = await geocodeApi.reverse(lat, lng)
-        setPickupPoint({ ...point, lat, lng })
-        setPickup(point.label || fallback.label)
+        const snapped = await geocodeApi.nearestRoad(lat, lng)
+        if (mapPickRef.current !== request) return
+        const { label } = await geocodeApi.reverse(snapped.lat, snapped.lng)
+        point = { lat: snapped.lat, lng: snapped.lng, label: label || fallback.label }
       } catch {
-        setPickupPoint(fallback)
-        setPickup(fallback.label)
+        // Keep the clicked point if road snapping or its address lookup fails.
       }
-    } finally {
-      setPickupConfirmed(true)
-      setMapPickupMode(false)
-      setMapPickupLoading(false)
     }
+    if (mapPickRef.current !== request) return
+    try {
+      if (!point) {
+        const { label } = await geocodeApi.reverse(lat, lng)
+        point = { ...fallback, label: label || fallback.label }
+      }
+    } catch (error) {
+      if (mapPickRef.current !== request) return
+      if (error?.response?.status === 422) {
+        setLocationError(apiErrorMessage(error, `Choose a ${pick.field} within India.`))
+        updateMapPick(pick)
+        return
+      }
+    }
+    if (mapPickRef.current === request) selectLocation(pick.field, point || fallback)
   }
 
   useEffect(() => {
@@ -432,9 +455,11 @@ export default function PassengerView({ view, setView, toast }) {
   }, [activeRideId, toast])
 
   const handleBook = async () => {
+    if (geocoding || mapPickRef.current?.pending) return
     if (!dest.trim()) { toast('warning','Enter a destination'); return }
     if (!pickupConfirmed || !pickupPoint) { toast('warning','Choose a pickup suggestion or use GPS'); return }
     if (!destinationConfirmed || !destinationPoint) { toast('warning','Choose a destination suggestion'); return }
+    updateMapPick(null)
     setBooking(true)
     const tier = RIDE_TIERS.find(t=>t.id===selected)
     try {
@@ -754,7 +779,7 @@ export default function PassengerView({ view, setView, toast }) {
                     setPickupConfirmed(false)
                     setGpsActive(false)
                     setGpsLoading(false)
-                    setMapPickupMode(false)
+                    if (mapPickRef.current?.field === 'pickup') updateMapPick(null)
                   }}
                   placeholder="Pickup location"
                   className="h-[50px] border-0 bg-transparent px-0 shadow-none hover:border-transparent focus-visible:border-transparent focus-visible:ring-0"
@@ -762,18 +787,15 @@ export default function PassengerView({ view, setView, toast }) {
                 />
               </div>
               <div className="flex items-center justify-end gap-1">
-                <Button variant="ghost" size="sm" className="h-8 text-[12px] font-medium" onClick={() => { setMapPickupMode(v => !v); setSuggestionField(null) }} disabled={mapPickupLoading}>
-                  {mapPickupLoading ? <><Loader2 className="h-3 w-3 animate-spin" /> Selecting…</> : mapPickupMode ? 'Cancel map pick' : 'Choose on map'}
-                </Button>
-                <Button variant="ghost" size="sm" className="h-8 gap-1.5 text-[12px] font-medium" onClick={useCurrentLocation} disabled={gpsLoading || mapPickupLoading}>
+                <MapPickButton field="pickup" active={mapPick?.field === 'pickup'} disabled={geocoding} onClick={toggleMapPick} />
+                <Button variant="ghost" size="sm" className="h-8 gap-1.5 text-[12px] font-medium" onClick={useCurrentLocation} disabled={gpsLoading}>
                   <LocateFixed className="h-3.5 w-3.5" />{gpsLoading ? 'Locating…' : gpsActive ? 'GPS on' : 'Use GPS'}
                 </Button>
               </div>
             </div>
             {suggestionField === 'pickup' && suggestions.length > 0 && (
-              <SuggestionList items={suggestions} onChoose={point => chooseSuggestion('pickup', point)} />
+              <SuggestionList items={suggestions} onChoose={point => selectLocation('pickup', point)} />
             )}
-            {locationError && <p role="alert" className="rounded-lg border border-[#D93025]/25 bg-[#D93025]/10 px-3 py-2 text-[13px] text-[#D93025]">{locationError}</p>}
             <div className="space-y-2">
               <Label htmlFor="dest-input" className="text-[13px] font-semibold">Destination</Label>
               <div className="flex min-h-[52px] items-center gap-2.5 rounded-lg border border-[#D6D6D6] bg-white px-4 transition-[border-color,box-shadow] duration-150 focus-within:border-black focus-within:ring-[3px] focus-within:ring-black/10 dark:border-[#333333] dark:bg-[#1F1F1F] dark:focus-within:border-white dark:focus-within:ring-white/15">
@@ -789,16 +811,21 @@ export default function PassengerView({ view, setView, toast }) {
                     setSuggestionField('destination')
                     setDestinationConfirmed(false)
                     setDestinationPoint(null)
+                    if (mapPickRef.current?.field === 'destination') updateMapPick(null)
                   }}
                   placeholder="Where to?"
                   className="h-[50px] border-0 bg-transparent px-0 shadow-none hover:border-transparent focus-visible:border-transparent focus-visible:ring-0"
                   autoComplete="off"
                 />
               </div>
+              <div className="flex justify-end">
+                <MapPickButton field="destination" active={mapPick?.field === 'destination'} disabled={geocoding} onClick={toggleMapPick} />
+              </div>
             </div>
             {suggestionField === 'destination' && suggestions.length > 0 && (
-              <SuggestionList items={suggestions} onChoose={point => chooseSuggestion('destination', point)} />
+              <SuggestionList items={suggestions} onChoose={point => selectLocation('destination', point)} />
             )}
+            {locationError && <p role="alert" className="rounded-lg border border-[#D93025]/25 bg-[#D93025]/10 px-3 py-2 text-[13px] text-[#D93025]">{locationError}</p>}
           </div>
 
           {displayedEstimate && (
@@ -882,7 +909,7 @@ export default function PassengerView({ view, setView, toast }) {
             </div>
           </div>
 
-          <Button className="primary-action uber-cta h-[52px] w-full text-[16px]" onClick={handleBook} disabled={loading || booking || isRideActive} size="lg">
+          <Button className="primary-action uber-cta h-[52px] w-full text-[16px]" onClick={handleBook} disabled={loading || booking || geocoding || mapPick?.pending || isRideActive} size="lg">
             {geocoding ? <><Loader2 className="h-4 w-4 animate-spin" /> Finding locations…</>
               : booking ? <><Loader2 className="h-4 w-4 animate-spin" /> Booking…</>
                 : isRideActive ? 'Ride in progress'
@@ -908,7 +935,10 @@ export default function PassengerView({ view, setView, toast }) {
 
       {/* ── Live map: centerpiece, full-bleed ── */}
       <div className="map-surface order-1 relative h-[38dvh] min-h-[280px] w-full shrink-0 overflow-hidden lg:absolute lg:inset-0 lg:order-none lg:h-full lg:rounded-none">
-        <div className="absolute inset-0">
+        <div className={cn('absolute inset-0', mapPick && [
+          '[&_.maplibregl-canvas-container]:cursor-crosshair [&_.leaflet-container]:cursor-crosshair',
+          '[&_.maplibregl-marker]:!pointer-events-none [&_.leaflet-marker-icon]:!pointer-events-none',
+        ])}>
           <AppMap
             center={mapCenter}
             zoom={13}
@@ -922,13 +952,15 @@ export default function PassengerView({ view, setView, toast }) {
             vehicleMotion={ROUTED_TRACKING && isRideActive && hasLiveGpsMotion ? 'routed' : 'smooth'}
             followCamera={ridePhase === 'in_transit'}
             pickupPulse={mapPickupPulse}
-            onMapClick={mapPickupMode && !mapPickupLoading ? choosePickupOnMap : undefined}
+            onMapClick={mapPick && !mapPick.pending ? chooseLocationOnMap : undefined}
             style={{ borderRadius: 0 }}
           />
         </div>
-        {mapPickupMode && (
+        {mapPick && (
           <div className="pointer-events-none absolute left-1/2 top-4 z-10 -translate-x-1/2">
-            <Badge className="border-[#E2E2E2] bg-white px-3 py-1.5 text-[13px] font-semibold text-black shadow-[0_8px_24px_rgba(0,0,0,0.12)]">Tap the map to choose pickup</Badge>
+            <Badge role="status" className="border-[#E2E2E2] bg-white px-3 py-1.5 text-[13px] font-semibold text-black shadow-[0_8px_24px_rgba(0,0,0,0.12)]">
+              {mapPick.pending ? `Looking up the ${mapPick.field}…` : `Tap the map to choose your ${mapPick.field}`}
+            </Badge>
           </div>
         )}
         {isRideActive && activeRide && (
@@ -1160,6 +1192,21 @@ function InfoCard({ label, value, mono = false }) {
       <p className="shrink-0 text-[13px] text-[#6B6B6B] dark:text-[#AFAFAF]">{label}</p>
       <p className={cn('min-w-0 truncate text-right text-[14px] font-semibold', mono && 'font-mono tabular-nums')}>{value}</p>
     </div>
+  )
+}
+
+function MapPickButton({ field, active, disabled, onClick }) {
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="h-8 text-[12px] font-medium"
+      aria-label={active ? `Cancel ${field} map pick` : `Choose ${field} on map`}
+      disabled={disabled}
+      onClick={() => onClick(field)}
+    >
+      {active ? 'Cancel map pick' : 'Choose on map'}
+    </Button>
   )
 }
 
