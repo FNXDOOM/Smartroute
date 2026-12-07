@@ -61,7 +61,7 @@ def _user(db, email, role="passenger"):
     return user
 
 
-def _two_rider_route(db):
+def _two_rider_route(db, *, same_pickup=False):
     """Two pooled riders on one persisted carpool route."""
     driver = _user(db, "carpool_lifecycle_driver@example.com", role="admin")
     rider_a = _user(db, "carpool_rider_a@example.com")
@@ -79,7 +79,8 @@ def _two_rider_route(db):
     db.refresh(vehicle)
 
     stop_a = VirtualStop(cluster_id=9001, lat=12.9719, lng=77.6412, passenger_count=1)
-    stop_b = VirtualStop(cluster_id=9001, lat=12.9756, lng=77.6420, passenger_count=1)
+    second_pickup = (stop_a.lat, stop_a.lng) if same_pickup else (12.9756, 77.6420)
+    stop_b = VirtualStop(cluster_id=9001, lat=second_pickup[0], lng=second_pickup[1], passenger_count=1)
     db.add_all([stop_a, stop_b])
     db.flush()
 
@@ -96,8 +97,8 @@ def _two_rider_route(db):
     )
     ride_b = RideRequest(
         user_id=rider_b.id,
-        pickup_lat=12.9756,
-        pickup_lng=77.6420,
+        pickup_lat=stop_b.lat,
+        pickup_lng=stop_b.lng,
         dest_lat=12.9756,
         dest_lng=77.6066,
         status="clustered",
@@ -462,6 +463,33 @@ def test_onboard_passenger_cannot_cancel_through_status_patch():
     finally:
         if persisted is not None:
             _cleanup(db, persisted, [ride_a.id, ride_b.id], stop_ids, vehicle.id)
+        db.close()
+
+
+def test_depart_waits_for_both_riders_at_one_pickup():
+    db = SessionLocal()
+    persisted = None
+    try:
+        driver, rider_a, rider_b, vehicle, ride_a, ride_b, persisted = _two_rider_route(db, same_pickup=True)
+        route_id = persisted.route_id
+        accept_route(route_id=route_id, db=db, current_user=driver)
+        _board_rider(db, route_id, driver, rider_a, ride_a)
+
+        with pytest.raises(HTTPException, match="same pickup") as refused:
+            depart_carpool_route(route_id=route_id, db=db, current_user=driver)
+        assert refused.value.status_code == 409
+        db.refresh(ride_a)
+        assert ride_a.carpool_status == "boarded"
+
+        _board_rider(db, route_id, driver, rider_b, ride_b)
+        result = depart_carpool_route(route_id=route_id, db=db, current_user=driver)
+        assert set(result["ride_ids"]) == {ride_a.id, ride_b.id}
+        db.refresh(ride_a)
+        db.refresh(ride_b)
+        assert ride_a.carpool_status == ride_b.carpool_status == "in_transit"
+    finally:
+        if persisted is not None:
+            _cleanup(db, persisted, [ride_a.id, ride_b.id], [ride_a.virtual_stop_id, ride_b.virtual_stop_id], vehicle.id)
         db.close()
 
 

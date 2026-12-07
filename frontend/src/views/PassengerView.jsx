@@ -21,7 +21,7 @@ import { Switch } from '@/components/ui/switch'
 import { Progress } from '@/components/ui/progress'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { StatusBadge, PageHeader, DashboardEmptyState, LoadingRows, MapLegend } from '@/components/dashboard-shared'
-import { findActiveRide } from './passengerActiveRide.js'
+import { findActiveRide, passengerRidePhase } from './passengerActiveRide.js'
 import { resolveApproachOrigin, tierVehicleKind } from '../map/ambientFleet.js'
 import { buildRoute } from '../map/routeUtils.js'
 
@@ -36,8 +36,18 @@ const RIDE_STAGES = ['pending', 'clustered', 'assigned', 'arriving', 'in_progres
 const RIDE_STAGE_LABELS = { pending: 'Requested', clustered: 'Clustered', assigned: 'Assigned', arriving: 'Arriving', ready_for_pickup: 'At pickup', in_progress: 'In transit', completed: 'Delivered' }
 const DEFAULT_MAP_CENTER = [12.9784, 77.6408]
 const EMPTY_ROUTE_GEOMETRY = []
+const CARPOOL_PICKUP_LABELS = {
+  on_the_way: 'Driver on the way',
+  at_pickup: 'Driver at pickup',
+  waiting_to_board: 'Waiting to board',
+  waiting_to_depart: 'On board · waiting to leave',
+}
 
 function rideStageLabel(ride, status = ride.status) {
+  if (status === ride.status) {
+    const label = CARPOOL_PICKUP_LABELS[passengerRidePhase(ride)]
+    if (label) return label
+  }
   if (status === 'pending' && ride.is_shared) return 'Finding riders'
   if (status === 'clustered') return 'Finding driver'
   return RIDE_STAGE_LABELS[status] || status.replace(/_/g, ' ')
@@ -240,6 +250,9 @@ export default function PassengerView({ view, setView, toast }) {
 
   const activeRideId = activeRide?.id
   const activeRideStatus = activeRide?.status
+  const ridePhase = passengerRidePhase(activeRide)
+  const waitingAtPickup = activeRideStatus === 'ready_for_pickup'
+    || ridePhase === 'at_pickup' || ridePhase === 'waiting_to_depart'
   const activeVehicleRouteId = rideVehicle?.assigned_route_id
   const activePickupLat = activeRide?.pickup_lat
   const activePickupLng = activeRide?.pickup_lng
@@ -327,7 +340,7 @@ export default function PassengerView({ view, setView, toast }) {
   const approachTargetLng = routeEstimate?.pickupStop?.lng ?? activePickupLng
 
   useEffect(() => {
-    if (!activeRideId || !rideVehicleId || !['assigned', 'arriving'].includes(activeRideStatus)) return undefined
+    if (!activeRideId || !rideVehicleId || waitingAtPickup || !['assigned', 'arriving'].includes(activeRideStatus)) return undefined
     if (!Number.isFinite(approachTargetLat) || !Number.isFinite(approachTargetLng)) return undefined
     const target = { lat: approachTargetLat, lng: approachTargetLng }
     const origin = resolveApproachOrigin({ lat: rideVehicleLat, lng: rideVehicleLng }, target, 750)
@@ -351,7 +364,7 @@ export default function PassengerView({ view, setView, toast }) {
         })
       })
     return () => { cancelled = true }
-  }, [activeRideId, activeRideStatus, rideVehicleId, rideVehicleLat, rideVehicleLng, approachTargetLat, approachTargetLng, trafficRouting])
+  }, [activeRideId, activeRideStatus, waitingAtPickup, rideVehicleId, rideVehicleLat, rideVehicleLng, approachTargetLat, approachTargetLng, trafficRouting])
 
   useEffect(() => {
     if (!activeRideId || !rideVehicleId) return undefined
@@ -466,9 +479,9 @@ export default function PassengerView({ view, setView, toast }) {
       const ride = await ridesApi.confirmPickup(activeRide.id)
       setActiveRide(ride)
       setTrips(prev => prev.map(t => t.id === ride.id ? ride : t))
-      toast('success', 'Pickup confirmed', 'Your driver has been notified that you are at the assigned stop.')
+      toast('success', 'Driver notified', 'Wait at the pickup point until your driver is ready for you to board.')
     } catch (error) {
-      toast('error', 'Could not confirm pickup', apiErrorMessage(error, ''))
+      toast('error', 'Could not notify your driver', apiErrorMessage(error, ''))
     }
   }
 
@@ -488,7 +501,6 @@ export default function PassengerView({ view, setView, toast }) {
   const displayVehicle = mapVehicle || null
   const isRideActive = !!activeRide && !['completed', 'cancelled'].includes(activeRide.status)
   const mapPickupPulse = !!activeRide && ['pending', 'clustered'].includes(activeRide.status)
-  const mapPickup = activeRide ? { lat: activeRide.pickup_lat, lng: activeRide.pickup_lng, label: activeRide.pickup_label } : pickupCoords
   const mapDestination = activeRide ? { lat: activeRide.dest_lat, lng: activeRide.dest_lng, label: activeRide.destination_label } : destCoords
   const hasLiveGpsMotion = Number.isFinite(rideVehicle?.fixTimestamp) && (trackingNow - rideVehicle.fixTimestamp) < 25_000
 
@@ -496,9 +508,12 @@ export default function PassengerView({ view, setView, toast }) {
     routeEstimate?.pickupStop
       || (activeRide ? { lat: activeRide.pickup_lat, lng: activeRide.pickup_lng } : null)
   ), [routeEstimate?.pickupStop, activeRide])
+  const mapPickup = activeRide
+    ? { ...pickupStopCoords, label: pickupWalkMeters > 1 ? 'Carpool pickup point' : activeRide.pickup_label }
+    : pickupCoords
 
   const fallbackVehicleAnimation = useMemo(() => {
-    if (!isRideActive || !rideVehicle || hasLiveGpsMotion) return null
+    if (!isRideActive || !rideVehicle || hasLiveGpsMotion || waitingAtPickup) return null
     const animatedVehicle = {
       ...rideVehicle,
       vehicle_type: rideVehicle.vehicle_type || activeRide?.ride_option_id,
@@ -523,7 +538,7 @@ export default function PassengerView({ view, setView, toast }) {
         preserveRouteProgress: true,
       }
     }
-    if (activeRide.status === 'in_progress') {
+    if (ridePhase === 'in_transit') {
       const tripPath = routeGeometry.length > 1
         ? routeGeometry
         : [[activeRide.pickup_lng, activeRide.pickup_lat], [activeRide.dest_lng, activeRide.dest_lat]]
@@ -553,7 +568,7 @@ export default function PassengerView({ view, setView, toast }) {
       }
     }
     return null
-  }, [isRideActive, rideVehicle, hasLiveGpsMotion, activeRide, pickupStopCoords, approachRoute, routeGeometry, routeEstimate])
+  }, [isRideActive, rideVehicle, hasLiveGpsMotion, waitingAtPickup, activeRide, ridePhase, pickupStopCoords, approachRoute, routeGeometry, routeEstimate])
 
   const ambientCenterLat = mapPickup?.lat ?? DEFAULT_MAP_CENTER[0]
   const ambientCenterLng = mapPickup?.lng ?? DEFAULT_MAP_CENTER[1]
@@ -570,11 +585,11 @@ export default function PassengerView({ view, setView, toast }) {
 
   const effectiveDisplayVehicle = useMemo(() => {
     if (!displayVehicle) return null
-    if (!hasLiveGpsMotion && activeRide?.status === 'ready_for_pickup' && pickupStopCoords) {
+    if (!hasLiveGpsMotion && waitingAtPickup && pickupStopCoords) {
       return { ...displayVehicle, lat: pickupStopCoords.lat, lng: pickupStopCoords.lng }
     }
     return displayVehicle
-  }, [displayVehicle, hasLiveGpsMotion, activeRide?.status, pickupStopCoords])
+  }, [displayVehicle, hasLiveGpsMotion, waitingAtPickup, pickupStopCoords])
 
   const trackedMapVehicle = effectiveDisplayVehicle && passengerTrackingVehicle(
     effectiveDisplayVehicle, activeRide, routeEstimate?.planned && routeEstimate.geometry === routeGeometry,
@@ -593,6 +608,9 @@ export default function PassengerView({ view, setView, toast }) {
       <TrackingView
         key={activeRide?.id}
         ride={activeRide}
+        pickupCoords={mapPickup}
+        pickupWalkMeters={pickupWalkMeters}
+        onConfirmPickup={confirmPickup}
         vehicle={effectiveDisplayVehicle}
         routeGeometry={routeGeometry}
         planned={routeEstimate?.planned && routeEstimate.geometry === routeGeometry}
@@ -634,9 +652,6 @@ export default function PassengerView({ view, setView, toast }) {
                     <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#8A8A8A]">Active booking</p>
                     <p className="mt-1 truncate text-[15px] font-bold tracking-[-0.01em]">Ride #{activeRide.id} · {activeRide.ride_option_name || 'SwiftX'}</p>
                     <p className="mt-0.5 text-[12px] font-medium text-[#6B6B6B] dark:text-[#AFAFAF]">{activeRide.is_shared === false ? 'Private ride' : 'Carpool'}</p>
-                    {activeRide.is_shared && pickupWalkMeters != null && pickupWalkMeters > 1 && (
-                      <p className="mt-1 text-[11px] font-semibold text-primary">Walk about {Math.round(pickupWalkMeters)} m to the shared pickup stop</p>
-                    )}
                   </div>
                     <StatusBadge status={activeRide.status} label={rideStageLabel(activeRide)} />
                 </div>
@@ -646,7 +661,7 @@ export default function PassengerView({ view, setView, toast }) {
                   <ol className="mt-2.5 grid grid-cols-3 gap-1 sm:grid-cols-6" aria-label="Ride progress">
                     {RIDE_STAGES.map((key, idx) => {
                       const passed = activeStageIndex >= idx
-                      const current = activeRide.status === key
+                      const current = activeStageIndex === idx
                       return (
                         <li key={key} className="flex min-w-0 flex-col items-center gap-1 text-center">
                           <span
@@ -692,14 +707,7 @@ export default function PassengerView({ view, setView, toast }) {
 
                 {isRideActive ? (
                   <div className="flex flex-col gap-2">
-                    {activeRide.is_shared && activeRide.status === 'arriving' && (
-                      <Button className="w-full" size="sm" onClick={confirmPickup}>
-                        <CheckCircle2 className="h-3.5 w-3.5" /> I’m at the assigned pickup stop
-                      </Button>
-                    )}
-                    {activeRide.is_shared && activeRide.status === 'ready_for_pickup' && (
-                      <p className="rounded-lg bg-primary/10 px-3 py-2 text-center text-xs font-semibold text-primary">Driver notified. Please wait at the assigned pickup stop.</p>
-                    )}
+                    <CarpoolPickupInstructions phase={ridePhase} walkMeters={pickupWalkMeters} onConfirm={confirmPickup} />
                     {/* Razorpay fare payment — backend-verified; success only
                         after POST /payments/verify confirms it. */}
                     <div className="flex gap-2">
@@ -912,7 +920,7 @@ export default function PassengerView({ view, setView, toast }) {
             vehicleAnimation={fallbackVehicleAnimation}
             ambientFleet={ambientHomeFleet}
             vehicleMotion={ROUTED_TRACKING && isRideActive && hasLiveGpsMotion ? 'routed' : 'smooth'}
-            followCamera={activeRide?.status === 'in_progress'}
+            followCamera={ridePhase === 'in_transit'}
             pickupPulse={mapPickupPulse}
             onMapClick={mapPickupMode && !mapPickupLoading ? choosePickupOnMap : undefined}
             style={{ borderRadius: 0 }}
@@ -1067,16 +1075,43 @@ function TripDetail({ ride, vehicle, onCancel, onBack }) {
 const ROUTED_TRACKING = true
 
 function passengerTrackingVehicle(vehicle, ride, planned) {
-  const trackingLeg = ride?.status === 'in_progress' ? 'drop' : 'pickup'
+  const trackingLeg = passengerRidePhase(ride) === 'in_transit' ? 'drop' : 'pickup'
   return {
     ...vehicle, trackingLeg, trackingSnap: planned,
     trackingKey: `${ride?.id}:${vehicle.assigned_route_id}:${trackingLeg}:${planned}`,
   }
 }
 
-function TrackingView({ ride, vehicle, routeGeometry, planned, vehicleAnimation = null, hasLiveGpsMotion = false, ambientFleet = null, onBack }) {
+function CarpoolPickupInstructions({ phase, walkMeters, onConfirm }) {
+  const canConfirm = phase === 'on_the_way' || phase === 'at_pickup'
+  let instructions
+  if (canConfirm) {
+    instructions = walkMeters > 1
+      ? `Go to the pickup point on your map, about ${Math.round(walkMeters)} m from the spot you chose.`
+      : 'Wait at the pickup point you chose.'
+  } else if (phase === 'waiting_to_board') {
+    instructions = 'Your driver knows you’re here. Wait at the pickup point until it’s time to board.'
+  } else if (phase === 'waiting_to_depart') {
+    instructions = 'You’re on board. Your driver will leave when everyone at this pickup point is on board.'
+  } else {
+    return null
+  }
+
+  return (
+    <div className="space-y-2 rounded-lg bg-primary/10 px-3 py-2 text-sm">
+      <p role="status">{instructions}</p>
+      {canConfirm && (
+        <Button size="sm" onClick={onConfirm}>
+          <CheckCircle2 className="h-3.5 w-3.5" /> I’m at the pickup point
+        </Button>
+      )}
+    </div>
+  )
+}
+
+function TrackingView({ ride, pickupCoords, pickupWalkMeters, onConfirmPickup, vehicle, routeGeometry, planned, vehicleAnimation = null, hasLiveGpsMotion = false, ambientFleet = null, onBack }) {
   const [follow, setFollow] = useState(false)
-  const pickupCoords = ride ? { lat: ride.pickup_lat, lng: ride.pickup_lng, label: ride.pickup_label } : null
+  const phase = passengerRidePhase(ride)
   const destCoords = ride ? { lat: ride.dest_lat, lng: ride.dest_lng, label: ride.destination_label } : null
   const displayVehicle = vehicle || null
   const trackingPickupPulse = !!ride && ['pending', 'clustered'].includes(ride.status)
@@ -1098,9 +1133,7 @@ function TrackingView({ ride, vehicle, routeGeometry, planned, vehicleAnimation 
               Follow vehicle
             </Button>
             <span role="status" className="text-sm text-[#6B6B6B] dark:text-[#AFAFAF]">
-              {hasLiveGpsMotion ? 'Live GPS'
-                : ride?.status === 'ready_for_pickup' ? 'Waiting at pickup'
-                : 'Live route animation'}
+              {hasLiveGpsMotion ? 'Live GPS' : vehicleAnimation ? 'Simulated vehicle location' : 'Last known vehicle location'}
             </span>
           </>
         )}
@@ -1110,10 +1143,11 @@ function TrackingView({ ride, vehicle, routeGeometry, planned, vehicleAnimation 
             : ride && 'Awaiting vehicle assignment…'}
         </span>
       </div>
+      <CarpoolPickupInstructions phase={phase} walkMeters={pickupWalkMeters} onConfirm={onConfirmPickup} />
       <div className="min-h-0 flex-1 bg-[#EEEEEE] dark:bg-[#111111]">
         {!ride
           ? <div className="mx-auto w-full max-w-[560px] p-4 md:p-8"><DashboardEmptyState icon={Navigation} title="No active ride" hint="Start a booking from Home to track it live here." action={<Button size="sm" onClick={onBack}>Back home</Button>} /></div>
-          : <AppMap center={center} zoom={14} height="100%" vehicles={vList} pickup={pickupCoords} destination={destCoords} routeGeometry={routeGeometry} vehicleAnimation={vehicleAnimation} ambientFleet={ambientFleet} pickupPulse={trackingPickupPulse} vehicleMotion={ROUTED_TRACKING && hasLiveGpsMotion ? 'routed' : 'smooth'} followCamera={ROUTED_TRACKING ? follow : ride.status === 'in_progress'} />
+          : <AppMap center={center} zoom={14} height="100%" vehicles={vList} pickup={pickupCoords} destination={destCoords} routeGeometry={routeGeometry} vehicleAnimation={vehicleAnimation} ambientFleet={ambientFleet} pickupPulse={trackingPickupPulse} vehicleMotion={ROUTED_TRACKING && hasLiveGpsMotion ? 'routed' : 'smooth'} followCamera={ROUTED_TRACKING ? follow : phase === 'in_transit'} />
         }
       </div>
     </div>

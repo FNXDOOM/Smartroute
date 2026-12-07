@@ -27,7 +27,27 @@ test('keeps genuinely pending stops, even when the preview reaches the destinati
   assert.deepEqual(view.stops.map(stop => stop.riders.map(rider => rider.id)), [[1], [2], [1]])
   assert.equal(view.remainingCount, 2)
   assert.equal(view.boardedCount, 1)
+  assert.equal(view.waitingAtBoardedPickup, true)
   assert.equal(view.readyToClose, false)
+})
+
+test('co-located pickup waypoints are one visit until both riders board', () => {
+  const pickups = [
+    { waypoint_type: 'pickup', lat: 13, lng: 77, passenger_ids: [1] },
+    { waypoint_type: 'pickup', lat: 13, lng: 77, passenger_ids: [2] },
+    { waypoint_type: 'pickup', lat: 14, lng: 77, passenger_ids: [3] },
+  ]
+  const first = { id: 1, status: 'in_progress', carpool_status: 'boarded' }
+  const second = { id: 2, status: 'ready_for_pickup' }
+  const third = { id: 3, status: 'assigned' }
+  const allWaiting = carpoolItinerary(pickups, [{ id: 1, status: 'assigned' }, second, third])
+  assert.deepEqual(allWaiting.stops.map(stop => stop.riders.map(rider => rider.id)), [[1, 2], [3]])
+  assert.equal(carpoolItinerary(pickups, [first, second, third]).waitingAtBoardedPickup, true)
+  assert.equal(carpoolItinerary(pickups, [first, { ...second, status: 'cancelled' }, third]).waitingAtBoardedPickup, false)
+  const boarded = carpoolItinerary(pickups, [first, { ...second, status: 'in_progress', carpool_status: 'boarded' }, third])
+  assert.equal(boarded.waitingAtBoardedPickup, false)
+  assert.equal(boarded.boardedCount, 2)
+  assert.deepEqual(boarded.stops.map(stop => stop.riders.map(rider => rider.id)), [[3]])
 })
 
 test('clears terminal stops without mistaking missing ride data for completion', () => {

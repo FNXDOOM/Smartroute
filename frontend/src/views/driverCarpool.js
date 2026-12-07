@@ -14,22 +14,38 @@ export function carpoolItinerary(waypoints, rides) {
   const ids = new Set(waypoints.flatMap(stop => stop.passenger_ids ?? []))
   const known = [...ids].map(id => byId.get(id))
   const remaining = known.filter(ride => ride && !TERMINAL_RIDES.has(ride.status))
-  const stops = waypoints.flatMap(stop => {
+  const visits = []
+  for (const stop of waypoints) {
+    const previous = visits.at(-1)
+    if (stop.waypoint_type === 'pickup' && previous?.waypoint_type === 'pickup'
+      && Number.isFinite(stop.lat) && Number.isFinite(stop.lng)
+      && stop.lat === previous.lat && stop.lng === previous.lng) {
+      previous.passenger_ids.push(...(stop.passenger_ids ?? []))
+    } else {
+      visits.push({ ...stop, passenger_ids: [...(stop.passenger_ids ?? [])] })
+    }
+  }
+  let waitingAtBoardedPickup = false
+  const stops = visits.flatMap(stop => {
     const pickup = stop.waypoint_type === 'pickup'
     if (!pickup && !['destination', 'dropoff'].includes(stop.waypoint_type)) return []
-    const riders = [...new Set(stop.passenger_ids ?? [])].flatMap(id => {
+    const riders = [...new Set(stop.passenger_ids)].flatMap(id => {
       const ride = byId.get(id)
       if (ride && (TERMINAL_RIDES.has(ride.status) || (pickup && (
         ride.status === 'in_progress' || PICKUP_DONE.has(ride.carpool_status)
       )))) return []
       return [{ id, ride }]
     })
+    if (pickup && riders.length && stop.passenger_ids.some(id => byId.get(id)?.carpool_status === 'boarded')) {
+      waitingAtBoardedPickup = true
+    }
     return riders.length ? [{ ...stop, pickup, riders }] : []
   })
   return {
     stops,
     remainingCount: remaining.length + known.filter(ride => !ride).length,
     boardedCount: remaining.filter(ride => ride.carpool_status === 'boarded').length,
+    waitingAtBoardedPickup,
     readyToClose: known.length > 0 && known.every(ride => ride && TERMINAL_RIDES.has(ride.status)),
   }
 }

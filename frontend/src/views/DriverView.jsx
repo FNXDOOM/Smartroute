@@ -439,12 +439,14 @@ export default function DriverView({ user, view, setView, toast }) {
   }
 
   const openFullNav = (route = currentDriverRoute) => {
+    const carpoolRun = route?.route_metadata?.carpool_run
+    if (carpoolRun && simPathRef.current) resetSim()
     // Discard paused single run before full drive.
-    if (!simActive && runRide && simProgress > 0) resetSim()
+    else if (!simActive && runRide && simProgress > 0) resetSim()
     setPreviewRide(null)
     setNavRoute(route || null)
     setView('driver-map')
-    if (!simActive && (route || rides.some((r) => !r.is_shared && ['assigned', 'arriving', 'ready_for_pickup', 'in_progress'].includes(r.status)))) {
+    if (!carpoolRun && !simActive && (route || rides.some((r) => !r.is_shared && ['assigned', 'arriving', 'ready_for_pickup', 'in_progress'].includes(r.status)))) {
       toggleDriveSimulation(null, route || null)
     }
   }
@@ -465,10 +467,14 @@ export default function DriverView({ user, view, setView, toast }) {
     }
   }
 
-  const startFullNav = async (route = currentDriverRoute) => {
+  const startFullNav = async (route = currentDriverRoute, { preview = false } = {}) => {
     if (route && !(route.route_metadata || {}).driver_accepted) {
       const accepted = await acceptAssignedRoute(route)
       if (!accepted) return
+    }
+    if (route?.route_metadata?.carpool_run && !preview) {
+      openFullNav(route)
+      return
     }
     setPreviewRide(null)
     setNavRoute(route || null)
@@ -526,14 +532,14 @@ export default function DriverView({ user, view, setView, toast }) {
           try {
             await routeApi.announceCarpoolPickup(routeId, rideId)
             await refreshRides()
-            toast('success', 'Pickup announced', `Rider #${rideId} was asked to walk to the assigned stop.`)
+            toast('success', 'Rider notified', `Rider #${rideId} was asked to get ready at their pickup point.`)
           } catch (error) { toast('error', 'Could not notify rider', apiErrorMessage(error, '')) }
         }}
         onConfirmPickup={async (routeId, rideId) => {
           try {
             await routeApi.confirmCarpoolPickup(routeId, rideId)
             await refreshRides()
-            toast('success', 'Passenger picked up', 'Start the trip when you are ready to depart.')
+            toast('success', 'Passenger on board')
           } catch (error) { toast('error', 'Could not confirm pickup', apiErrorMessage(error, '')) }
         }}
         onMarkArrived={async (routeId, rideId) => {
@@ -675,7 +681,7 @@ export default function DriverView({ user, view, setView, toast }) {
       {/* Quick actions */}
       <Card>
         <CardContent className="flex flex-wrap gap-2 p-3.5">
-          <Button onClick={openFullNav} className="flex-1 sm:flex-none">
+          <Button onClick={() => openFullNav()} className="flex-1 sm:flex-none">
             <Navigation className="h-4 w-4" /> Open Live Navigation
           </Button>
           <Button variant="outline" onClick={updateLocation} disabled={updatingLoc || !myVehicle}>
@@ -1120,6 +1126,7 @@ function RoutesView({ routes, myVehicle, loading, onBack, onStartNav }) {
 
   const list = routes?.length ? routes : []
   const activeRoute = list.find((r) => (r.id ?? r.route_id) === selectedId) || list[0] || null
+  const isCarpool = activeRoute?.route_metadata?.carpool_run
   const stopCount = activeRoute?.waypoints?.length || 0
   const routeWaypoints = activeRoute?.waypoints || []
   const routeGeometry = pathForRoute(activeRoute)
@@ -1150,7 +1157,7 @@ function RoutesView({ routes, myVehicle, loading, onBack, onStartNav }) {
           </div>
         </div>
           <Button size="sm" onClick={() => onStartNav(activeRoute)} disabled={!activeRoute} className="gap-1.5">
-          <Navigation className="h-3.5 w-3.5" /> Accept & Start Navigation
+           <Navigation className="h-3.5 w-3.5" /> {isCarpool ? (activeRoute.route_metadata.driver_accepted ? 'Open map' : 'Accept & open map') : 'Accept & Start Navigation'}
         </Button>
       </div>
 
@@ -1235,7 +1242,7 @@ function RoutesView({ routes, myVehicle, loading, onBack, onStartNav }) {
                 </div>
               ))}
             </div>
-            <Button className="w-full gap-1.5" onClick={() => onStartNav(activeRoute)} disabled={!activeRoute}>
+            <Button className="w-full gap-1.5" onClick={() => onStartNav(activeRoute, { preview: true })} disabled={!activeRoute}>
               <Play className="h-4 w-4" /> Launch Interactive Simulation
             </Button>
           </CardContent>
@@ -1259,19 +1266,9 @@ function carpoolDistanceMeters(aLat, aLng, bLat, bLng) {
 function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBack, onOpenMap, onAcceptRoute, onAnnouncePickup, onMarkArrived, onConfirmPickup, onDepart, onConfirmDropoff, onCompleteRun }) {
   const route = assignedRoute?.route_metadata?.carpool_run ? assignedRoute : null
   const waypoints = route?.waypoints || []
-  const { stops, remainingCount, boardedCount, readyToClose } = carpoolItinerary(waypoints, rides)
+  const { stops, remainingCount, boardedCount, waitingAtBoardedPickup, readyToClose } = carpoolItinerary(waypoints, rides)
   const accepted = Boolean(route?.route_metadata?.driver_accepted)
   const routeGeometry = pathForRoute(route)
-  const carpoolVehicleAnimation = routeGeometry.length > 1 ? {
-    key: `driver-carpool-${route?.route_id ?? route?.id ?? 'run'}-${routeGeometry.length}`,
-    vehicleId: vehicle?.id || route?.vehicle_id || 'carpool-auto',
-    vehicle: vehicle || { id: 'carpool-auto', status: 'active', vehicle_type: 'auto' },
-    path: routeGeometry,
-    durationMs: 24_000,
-    loop: true,
-    drawTrail: true,
-    color: '#18181b',
-  } : null
   const center = waypoints.length
     ? [
         waypoints.reduce((sum, waypoint) => sum + waypoint.lat, 0) / waypoints.length,
@@ -1293,7 +1290,7 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {accepted && boardedCount > 0 && (
-            <Button variant="outline" onClick={() => onDepart(route.route_id)} className="gap-1.5">
+            <Button variant="outline" onClick={() => onDepart(route.route_id)} disabled={waitingAtBoardedPickup} className="gap-1.5">
               <Play className="h-4 w-4" /> Start trip ({boardedCount})
             </Button>
           )}
@@ -1333,7 +1330,6 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
             <div className="relative h-[min(38vh,420px)] min-h-56 border-b md:h-[420px]">
               <AppMap center={center} zoom={13.5} height="100%" routeGeometry={routeGeometry}
                 vehicles={vehicle && vehicle.id === route.vehicle_id ? [vehicle] : []}
-                vehicleAnimation={carpoolVehicleAnimation}
                 waypoints={stops.map((stop, index) => ({ ...stop, marker_label: String(index + 1) }))} />
               <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-xl border bg-card/95 px-3 py-2 shadow backdrop-blur">
                 <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Users className="h-4 w-4" /></span>
@@ -1352,7 +1348,10 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
           <Card className="min-w-0">
             <CardHeader className="pb-3">
               <CardTitle>Remaining stops</CardTitle>
-              <CardDescription>{accepted ? 'Confirm each stop after it happens.' : 'Accept the run before managing stops.'}</CardDescription>
+              <CardDescription>
+                {waitingAtBoardedPickup ? 'Confirm boarding for the other riders at this pickup point before leaving.'
+                  : accepted ? 'Confirm each stop after it happens.' : 'Accept the run before managing stops.'}
+              </CardDescription>
             </CardHeader>
             <CardContent>
               {!stops.length && <p className="text-sm text-muted-foreground">No stops remaining. The run will clear once it is closed.</p>}
@@ -1379,7 +1378,7 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
                             {accepted && ride && <div className="flex flex-wrap items-center gap-1.5">
                               {isPickup && <StatusBadge status={ride.status} />}
                               {isPickup && ride.status === 'assigned' && (
-                                <Button size="sm" className="h-7 px-2 text-[11px]" onClick={() => onAnnouncePickup(route.route_id, id)}>Ask rider to walk</Button>
+                                 <Button size="sm" className="h-7 px-2 text-[11px]" onClick={() => onAnnouncePickup(route.route_id, id)}>Notify rider</Button>
                               )}
                               {isPickup && ride.carpool_status === 'driver_arriving' && (
                                 <Button size="sm" className="h-7 px-2 text-[11px]" onClick={() => onMarkArrived(route.route_id, id)}>I have arrived</Button>
@@ -1388,7 +1387,7 @@ function CarpoolRouteView({ route: assignedRoute, rides, vehicle, loading, onBac
                                 <span className="text-[11px] text-muted-foreground">Waiting for rider confirmation</span>
                               )}
                               {isPickup && ride.status === 'ready_for_pickup' && (
-                                <Button size="sm" className="h-7 px-2 text-[11px]" onClick={() => onConfirmPickup(route.route_id, id)}>Confirm pickup</Button>
+                                 <Button size="sm" className="h-7 px-2 text-[11px]" onClick={() => onConfirmPickup(route.route_id, id)}>Confirm boarding</Button>
                               )}
                               {!isPickup && ['boarded', 'in_transit'].includes(ride.carpool_status) && (
                                 <Button size="sm" className="h-7 px-2 text-[11px]" onClick={() => onConfirmDropoff(route.route_id, id)}>Confirm drop-off</Button>

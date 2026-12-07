@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import groupby
 from typing import Callable, List, Optional, Sequence
 
 from sqlalchemy.orm import Session
@@ -14,6 +15,7 @@ from models.vehicle import Vehicle
 from models.virtual_stop import VirtualStop
 from services import route_plan_meta
 from services.notifications import create_notification, create_notifications_for_users
+from utils.geo import haversine_meters
 from utils.ride_states import (
     LIVE_ROUTE_STATUSES,
     RIDE_BOUND_STATUSES,
@@ -398,8 +400,8 @@ class CarpoolRun:
                     db,
                     user_ids={rider.user_id for rider in advancing},
                     notification_type="carpool_driver_accepted",
-                    title="Driver accepted your carpool run",
-                    message="Your driver has accepted the run. Be ready at your pickup stop when they arrive.",
+                    title="Driver accepted your carpool",
+                    message="Keep an eye on your ride. We'll let you know when to get ready at the pickup point.",
                     related_entity_type="route_plan",
                     related_entity_id=route_plan.id,
                     metadata={"route_id": route_plan.route_id},
@@ -434,7 +436,7 @@ class CarpoolRun:
         return ride
 
     def announce(self, ride_id: int) -> RideRequest:
-        """Tell one passenger to walk to their pickup stop."""
+        """Tell one passenger to get ready at their pickup point."""
         ride = self._rider(ride_id)
         route_plan = self.route_plan
 
@@ -446,12 +448,19 @@ class CarpoolRun:
                 ),
                 None,
             )
+            moved = pickup is not None and haversine_meters(
+                ride.pickup_lat, ride.pickup_lng, pickup.lat, pickup.lng
+            ) > 1
             create_notification(
                 self._db,
                 user_id=ride.user_id,
                 notification_type="carpool_pickup_requested",
-                title="Walk to your carpool pickup stop",
-                message="Your driver is approaching. Walk to the assigned pickup stop and confirm when you arrive.",
+                title="Your driver is on the way",
+                message=(
+                    "Go to the pickup point shown on your map. Tap “I’m at the pickup point” when you get there."
+                    if moved else
+                    "Be ready at the pickup point you chose. Tap “I’m at the pickup point” when you’re there."
+                ),
                 related_entity_type="ride_request",
                 related_entity_id=ride.id,
                 metadata={
@@ -474,7 +483,7 @@ class CarpoolRun:
                 user_id=ride.user_id,
                 notification_type="carpool_driver_arrived",
                 title="Your driver has arrived",
-                message="Your driver is at the pickup stop. Confirm when you are ready to board.",
+                message="Your driver is at the pickup point. Tap “I’m at the pickup point” if you haven’t already.",
                 related_entity_type="ride_request",
                 related_entity_id=ride.id,
                 metadata={"route_id": route_plan.route_id},
@@ -515,8 +524,8 @@ class CarpoolRun:
                 self._db,
                 user_id=ride.user_id,
                 notification_type="carpool_pickup_confirmed",
-                title="You are onboard",
-                message="Your driver confirmed pickup. You are now travelling to your destination.",
+                title="You’re on board",
+                message="Your driver confirmed you’re in the car. We’ll let you know when the trip starts.",
                 related_entity_type="ride_request",
                 related_entity_id=ride.id,
                 metadata={"route_id": route_plan.route_id},
@@ -556,10 +565,28 @@ class CarpoolRun:
         return self._hop("dropoff", ride, emit)
 
     def depart(self) -> List[RideRequest]:
-        """Start the trip: every boarded rider moves to IN_TRANSIT."""
-        boarded = [ride for ride in self.roster() if _stage_of(ride) == CARPOOL_BOARDED]
+        """Leave once riders at the current pickup visit have finished boarding."""
+        roster = {ride.id: ride for ride in self.roster()}
+        boarded = [ride for ride in roster.values() if _stage_of(ride) == CARPOOL_BOARDED]
         if not boarded:
             raise CarpoolRefused("conflict", "No passenger has boarded at a pickup stop yet")
+
+        # The planner can store a separate waypoint per rider at the same curb.
+        for location, waypoints in groupby(
+            self.route_plan.waypoints,
+            key=lambda wp: (wp.lat, wp.lng) if wp.waypoint_type == "pickup" else None,
+        ):
+            if location is None:
+                continue
+            stages = {
+                _stage_of(roster[ride_id])
+                for waypoint in waypoints
+                for ride_id in (waypoint.passenger_ids or [])
+                if ride_id in roster
+            }
+            if CARPOOL_BOARDED in stages and any(not stage_at_least(stage, CARPOOL_BOARDED) for stage in stages):
+                raise CarpoolRefused("conflict", "Finish boarding the other riders at this same pickup before leaving")
+
         route_plan = self.route_plan
         for ride in boarded:
             set_carpool_stage(ride, CARPOOL_IN_TRANSIT)
@@ -568,7 +595,7 @@ class CarpoolRun:
                 user_id=ride.user_id,
                 notification_type="carpool_ride_started",
                 title="Your ride has started",
-                message="The car is on the move towards your destination.",
+                message="Your driver has left the pickup point. Follow your trip on the map.",
                 related_entity_type="ride_request",
                 related_entity_id=ride.id,
                 metadata={"route_id": route_plan.route_id},
