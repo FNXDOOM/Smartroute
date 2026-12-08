@@ -1,8 +1,7 @@
-from typing import List
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from config import STADIA_API_KEY
 from database import get_db
 from models.user import User
 from models.vehicle import Vehicle
@@ -15,8 +14,10 @@ from schemas.vehicle import (
     VehicleUpdate,
 )
 from services.assignment.hungarian_assigner import assign_vehicles
-from services.routing.vrp_solver import build_road_distance_to_targets, build_stadia_distance_matrix
-from config import STADIA_API_KEY
+from services.routing.vrp_solver import (
+    build_road_distance_to_targets,
+    build_stadia_distance_matrix,
+)
 from utils.auth_utils import get_current_driver_user, get_current_user
 from utils.geo import haversine_meters
 from utils.ride_scope import LIVE_MODE
@@ -25,7 +26,7 @@ from utils.ride_states import VEHICLE_ACTIVE, VEHICLE_IDLE
 router = APIRouter()
 
 
-@router.get("/", response_model=List[VehicleResponse])
+@router.get("/", response_model=list[VehicleResponse])
 def list_vehicles(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_driver_user),
@@ -38,20 +39,18 @@ def list_vehicles(
 
 
 # /idle before /{vehicle_id}; avoids route conflict.
-@router.get("/idle", response_model=List[VehicleResponse])
+@router.get("/idle", response_model=list[VehicleResponse])
 def list_idle_vehicles(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_driver_user),
 ):
     """Return active vehicles that are available for assignment."""
-    query = db.query(Vehicle).filter(Vehicle.mode == LIVE_MODE, Vehicle.status == VEHICLE_IDLE)
+    query = db.query(Vehicle).filter(
+        Vehicle.mode == LIVE_MODE, Vehicle.status == VEHICLE_IDLE
+    )
     if current_user.role == "driver":
         query = query.filter(Vehicle.driver_user_id == current_user.id)
-    return (
-        query
-        .order_by(Vehicle.id.asc())
-        .all()
-    )
+    return query.order_by(Vehicle.id.asc()).all()
 
 
 @router.post("/assign", response_model=VehicleAssignmentResponse)
@@ -62,7 +61,9 @@ def assign_idle_vehicles_to_routes(
 ):
     """Assign idle vehicles to routes."""
 
-    vehicle_query = db.query(Vehicle).filter(Vehicle.mode == LIVE_MODE, Vehicle.status == VEHICLE_IDLE)
+    vehicle_query = db.query(Vehicle).filter(
+        Vehicle.mode == LIVE_MODE, Vehicle.status == VEHICLE_IDLE
+    )
     if current_user.role == "driver":
         vehicle_query = vehicle_query.filter(Vehicle.driver_user_id == current_user.id)
     if payload.vehicle_ids:
@@ -75,20 +76,30 @@ def assign_idle_vehicles_to_routes(
     if not routes:
         return VehicleAssignmentResponse(status="no_routes", assignments=[])
 
-    located_vehicles = [vehicle for vehicle in vehicles if vehicle.lat is not None and vehicle.lng is not None]
+    located_vehicles = [
+        vehicle
+        for vehicle in vehicles
+        if vehicle.lat is not None and vehicle.lng is not None
+    ]
     route_points = [{"lat": route.lat, "lng": route.lng} for route in routes]
     road_costs = None
     if located_vehicles:
-        vehicle_points = [{"lat": vehicle.lat, "lng": vehicle.lng} for vehicle in located_vehicles]
+        vehicle_points = [
+            {"lat": vehicle.lat, "lng": vehicle.lng} for vehicle in located_vehicles
+        ]
         if STADIA_API_KEY:
             road_costs = build_stadia_distance_matrix(vehicle_points, route_points)
         if road_costs is None:
             road_costs = build_road_distance_to_targets(vehicle_points, route_points)
 
-    located_costs = {
-        vehicle.id: road_costs[index]
-        for index, vehicle in enumerate(located_vehicles)
-    } if road_costs is not None else {}
+    located_costs = (
+        {
+            vehicle.id: road_costs[index]
+            for index, vehicle in enumerate(located_vehicles)
+        }
+        if road_costs is not None
+        else {}
+    )
 
     # Capacity-aware costs; 0 = unknown, always feasible.
     INFEASIBLE_COST = 10**12
@@ -104,21 +115,24 @@ def assign_idle_vehicles_to_routes(
             else:
                 # Outage fallback; normal path uses road costs.
                 vehicle_costs = [
-                    int(haversine_meters(vehicle.lat, vehicle.lng, route.lat, route.lng))
+                    int(
+                        haversine_meters(vehicle.lat, vehicle.lng, route.lat, route.lng)
+                    )
                     for route in routes
                 ]
         feasible = [
-            vehicle.capacity >= (route.passenger_count or 0)
-            for route in routes
+            vehicle.capacity >= (route.passenger_count or 0) for route in routes
         ]
         feasible_matrix.append(feasible)
-        cost_matrix.append([
-            cost if ok else INFEASIBLE_COST
-            for cost, ok in zip(vehicle_costs, feasible)
-        ])
+        cost_matrix.append(
+            [
+                cost if ok else INFEASIBLE_COST
+                for cost, ok in zip(vehicle_costs, feasible, strict=False)
+            ]
+        )
 
     matched_pairs = assign_vehicles(cost_matrix)
-    assignments: List[VehicleAssignmentItem] = []
+    assignments: list[VehicleAssignmentItem] = []
     matched_vehicle_indices = set()
     matched_route_indices = set()
 
@@ -142,10 +156,14 @@ def assign_idle_vehicles_to_routes(
     db.commit()
 
     unassigned_vehicle_ids = [
-        vehicle.id for idx, vehicle in enumerate(vehicles) if idx not in matched_vehicle_indices
+        vehicle.id
+        for idx, vehicle in enumerate(vehicles)
+        if idx not in matched_vehicle_indices
     ]
     unassigned_route_ids = [
-        route.route_id for idx, route in enumerate(routes) if idx not in matched_route_indices
+        route.route_id
+        for idx, route in enumerate(routes)
+        if idx not in matched_route_indices
     ]
 
     return VehicleAssignmentResponse(
@@ -169,7 +187,9 @@ def create_vehicle(
             detail="Only admin users can create vehicles",
         )
 
-    exists = db.query(Vehicle).filter(Vehicle.license_plate == payload.license_plate).first()
+    exists = (
+        db.query(Vehicle).filter(Vehicle.license_plate == payload.license_plate).first()
+    )
     if exists:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -201,9 +221,14 @@ def update_vehicle(
 
     vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
     if not vehicle:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+        )
     if current_user.role == "driver" and vehicle.driver_user_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vehicle is not assigned to this driver")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Vehicle is not assigned to this driver",
+        )
 
     if payload.status is not None:
         vehicle.status = payload.status
@@ -220,10 +245,19 @@ def update_vehicle(
         vehicle.assigned_route_id = payload.assigned_route_id
     if payload.driver_user_id is not None:
         if current_user.role != "admin":
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can assign drivers")
-        driver = db.query(User).filter(User.id == payload.driver_user_id, User.role == "driver").first()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only admins can assign drivers",
+            )
+        driver = (
+            db.query(User)
+            .filter(User.id == payload.driver_user_id, User.role == "driver")
+            .first()
+        )
         if not driver:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Driver user not found")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Driver user not found"
+            )
         vehicle.driver_user_id = driver.id
 
     db.commit()

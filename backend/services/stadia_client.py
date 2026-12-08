@@ -14,12 +14,12 @@ from config import (
     STADIA_CACHE_MAX_ENTRIES,
     STADIA_GEOCODER_URL,
     STADIA_MAP_MATCH_URL,
+    STADIA_MAP_STYLE_PATH,
     STADIA_MATRIX_URL,
     STADIA_NEAREST_ROADS_URL,
     STADIA_ROUTER_URL,
     STADIA_ROUTING_COSTING,
     STADIA_TILES_URL,
-    STADIA_MAP_STYLE_PATH,
 )
 from services import metrics
 from utils.ttl_cache import CACHE_MISS, TTLCache
@@ -48,12 +48,16 @@ def _get_http_client() -> httpx.Client:
         with _HTTP_CLIENT_LOCK:
             if _http_client is None:
                 _http_client = httpx.Client(
-                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                    limits=httpx.Limits(
+                        max_connections=20, max_keepalive_connections=10
+                    ),
                 )
     return _http_client
 
 
-def _request_json(url: str, *, params: dict | None = None, body: dict | None = None) -> dict:
+def _request_json(
+    url: str, *, params: dict | None = None, body: dict | None = None
+) -> dict:
     """Request a Stadia endpoint and return its JSON response."""
     if not STADIA_API_KEY:
         raise RuntimeError("Stadia API is not configured on the server")
@@ -76,9 +80,9 @@ def _request_json(url: str, *, params: dict | None = None, body: dict | None = N
         if response.status_code >= 400:
             raise StadiaHTTPError(response.status_code)
         return response.json()
-    except RuntimeError:
-        raise
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise
         # Never include the request URL or exception text: both can carry the API key.
         raise RuntimeError("Stadia request failed") from None
 
@@ -99,15 +103,19 @@ def _request_bytes(url: str, *, params: dict | None = None) -> tuple[bytes, str]
         )
         if response.status_code >= 400:
             raise RuntimeError("Stadia map resource request failed")
-        content_type = response.headers.get("content-type", "application/octet-stream").split(";", 1)[0]
+        content_type = response.headers.get(
+            "content-type", "application/octet-stream"
+        ).split(";", 1)[0]
         return response.content, content_type
-    except RuntimeError:
-        raise
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            raise
         raise RuntimeError("Stadia map resource request failed") from None
 
 
-def _round_coord(value: float) -> float:
+def _round_coord(value: float | None) -> float:
+    if value is None:
+        raise TypeError("Stadia location coordinate cannot be None")
     return round(float(value), 5)
 
 
@@ -194,7 +202,8 @@ def reverse_geocode(lat: float, lng: float) -> dict:
         key,
         24 * 60 * 60,
         lambda: _request_json(
-            f"{STADIA_GEOCODER_URL}/reverse", params={"point.lat": lat, "point.lon": lng}
+            f"{STADIA_GEOCODER_URL}/reverse",
+            params={"point.lat": lat, "point.lon": lng},
         ),
     )
 
@@ -222,10 +231,13 @@ def route(
     costing: str | None = None,
 ) -> dict:
     """Return a route between two coordinates."""
-    return route_many([
-        {"lat": from_lat, "lon": from_lng},
-        {"lat": to_lat, "lon": to_lng},
-    ], costing=costing)
+    return route_many(
+        [
+            {"lat": from_lat, "lon": from_lng},
+            {"lat": to_lat, "lon": to_lng},
+        ],
+        costing=costing,
+    )
 
 
 def route_many(locations: list[dict], *, costing: str | None = None) -> dict:
@@ -242,7 +254,9 @@ def route_many(locations: list[dict], *, costing: str | None = None) -> dict:
         body["date_time"] = {"type": 0}
     ttl = 5 * 60 if selected_costing in _TRAFFIC_COSTINGS else 60 * 60
     key = (selected_costing, _locations_key(locations))
-    return _cached("route", key, ttl, lambda: _request_json(STADIA_ROUTER_URL, body=body))
+    return _cached(
+        "route", key, ttl, lambda: _request_json(STADIA_ROUTER_URL, body=body)
+    )
 
 
 def nearest_roads(locations: list[dict]) -> dict:
@@ -272,7 +286,9 @@ def _request_matrix(body):
         raise
 
 
-def matrix(sources: list[dict], targets: list[dict], *, costing: str | None = None) -> dict:
+def matrix(
+    sources: list[dict], targets: list[dict], *, costing: str | None = None
+) -> dict:
     """Return a travel-cost matrix for source and target locations."""
     selected_costing = costing or STADIA_ROUTING_COSTING
     key = (selected_costing, _locations_key(sources), _locations_key(targets))
@@ -316,7 +332,7 @@ def _decode_polyline(encoded: str, precision: int = 6) -> list[list[float]]:
     """Decode an encoded route polyline into coordinates."""
     coordinates = []
     index = lat = lng = 0
-    factor = 10 ** precision
+    factor = 10**precision
     while index < len(encoded):
         shift = result = 0
         while True:
@@ -354,29 +370,33 @@ def extract_route_details(data: dict) -> dict:
             geometry.extend(decoded if not geometry else decoded[1:])
         end_shape_index = max(0, len(geometry) - 1)
         leg_summary = leg.get("summary") or {}
-        legs.append({
-            "index": index,
-            "geometry": decoded,
-            "distanceMeters": float(leg_summary.get("length") or 0) * 1000,
-            "durationSeconds": float(leg_summary.get("time") or 0),
-            "begin_shape_index": begin_shape_index,
-            "end_shape_index": end_shape_index,
-        })
+        legs.append(
+            {
+                "index": index,
+                "geometry": decoded,
+                "distanceMeters": float(leg_summary.get("length") or 0) * 1000,
+                "durationSeconds": float(leg_summary.get("time") or 0),
+                "begin_shape_index": begin_shape_index,
+                "end_shape_index": end_shape_index,
+            }
+        )
         for maneuver in leg.get("maneuvers", []) or []:
             instruction = (
                 maneuver.get("verbal_pre_transition_instruction")
                 or maneuver.get("verbal_instruction")
                 or maneuver.get("instruction")
             )
-            maneuvers.append({
-                "instruction": instruction,
-                "street_names": maneuver.get("street_names") or [],
-                "length_km": maneuver.get("length") or 0,
-                "duration_seconds": maneuver.get("time") or 0,
-                "type": maneuver.get("type"),
-                "begin_shape_index": maneuver.get("begin_shape_index"),
-                "end_shape_index": maneuver.get("end_shape_index"),
-            })
+            maneuvers.append(
+                {
+                    "instruction": instruction,
+                    "street_names": maneuver.get("street_names") or [],
+                    "length_km": maneuver.get("length") or 0,
+                    "duration_seconds": maneuver.get("time") or 0,
+                    "type": maneuver.get("type"),
+                    "begin_shape_index": maneuver.get("begin_shape_index"),
+                    "end_shape_index": maneuver.get("end_shape_index"),
+                }
+            )
     summary = trip.get("summary") or {}
     return {
         "distanceMeters": float(summary.get("length") or 0) * 1000,
@@ -423,7 +443,10 @@ def extract_nearest_point(data) -> dict | None:
             "lng",
             point.get(
                 "longitude",
-                nested.get("correlated_lon", nested.get("lon", nested.get("lng", nested.get("longitude")))),
+                nested.get(
+                    "correlated_lon",
+                    nested.get("lon", nested.get("lng", nested.get("longitude"))),
+                ),
             ),
         ),
     )

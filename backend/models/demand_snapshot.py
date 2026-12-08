@@ -1,4 +1,7 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Index
+from datetime import datetime
+
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
 from database import Base
@@ -12,15 +15,20 @@ class DemandSnapshot(Base):
         Index("ix_demand_snapshots_h3_index_created_at", "h3_index", "created_at"),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
-    job_run_id = Column(Integer, ForeignKey("job_runs.id"), nullable=False, index=True)
-    h3_index = Column(String, index=True, nullable=False)
-    lat = Column(Float, nullable=False)
-    lng = Column(Float, nullable=False)
-    lookback_days = Column(Integer, default=30, nullable=False)
-    historical_request_count = Column(Integer, default=0, nullable=False)
-    predicted_demand = Column(Float, default=0.0, nullable=False)
-    model_name = Column(String, nullable=True)
-    method = Column(String, nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    job_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("job_runs.id"), nullable=False, index=True
+    )
+    h3_index: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lng: Mapped[float] = mapped_column(Float, nullable=False)
+    lookback_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    historical_request_count: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False
+    )
+    predicted_demand: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    model_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    method: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

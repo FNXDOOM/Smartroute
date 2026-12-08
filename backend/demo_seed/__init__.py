@@ -13,4 +13,6 @@ def run(scenario: str, *, reset: bool = False, city: str | None = None):
         from demo_seed import pipeline
 
         return pipeline.run(city=city or "bengaluru", reset=reset)
-    raise ValueError(f"Unknown scenario '{scenario}'. Choose one of: {', '.join(SCENARIOS)}")
+    raise ValueError(
+        f"Unknown scenario '{scenario}'. Choose one of: {', '.join(SCENARIOS)}"
+    )

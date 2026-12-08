@@ -1,8 +1,18 @@
+import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from sqlalchemy.orm import Session
 
+from config import ALLOWED_ORIGINS
 from database import SessionLocal, get_db
 from models.notification import Notification
 from models.user import User
@@ -14,12 +24,14 @@ from schemas.notification import (
 )
 from services.notifications import manager
 from utils.auth_utils import get_current_user, get_user_from_token, get_websocket_token
-from config import ALLOWED_ORIGINS
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
-def _get_notification_for_user(db: Session, notification_id: int, user_id: int) -> Notification:
+def _get_notification_for_user(
+    db: Session, notification_id: int, user_id: int
+) -> Notification:
     """Return a notification after verifying that the user owns it."""
     notification = (
         db.query(Notification)
@@ -27,7 +39,9 @@ def _get_notification_for_user(db: Session, notification_id: int, user_id: int) 
         .first()
     )
     if not notification:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found"
+        )
     return notification
 
 
@@ -46,13 +60,18 @@ def list_notifications(
     notifications = query.order_by(Notification.created_at.desc()).limit(limit).all()
     unread_count = (
         db.query(Notification)
-        .filter(Notification.user_id == current_user.id, Notification.is_read.is_(False))
+        .filter(
+            Notification.user_id == current_user.id, Notification.is_read.is_(False)
+        )
         .count()
     )
     return NotificationListResponse(
         status="ok",
         unread_count=unread_count,
-        notifications=[NotificationResponse.model_validate(notification) for notification in notifications],
+        notifications=[
+            NotificationResponse.model_validate(notification)
+            for notification in notifications
+        ],
     )
 
 
@@ -64,7 +83,9 @@ def unread_count(
     """Return the number of unread notifications."""
     count = (
         db.query(Notification)
-        .filter(Notification.user_id == current_user.id, Notification.is_read.is_(False))
+        .filter(
+            Notification.user_id == current_user.id, Notification.is_read.is_(False)
+        )
         .count()
     )
     return NotificationActionResponse(status="ok", updated_count=count)
@@ -83,7 +104,9 @@ def mark_notification_read(
         notification.read_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(notification)
-    return NotificationReadResponse(status="ok", notification=NotificationResponse.model_validate(notification))
+    return NotificationReadResponse(
+        status="ok", notification=NotificationResponse.model_validate(notification)
+    )
 
 
 @router.patch("/read-all", response_model=NotificationActionResponse)
@@ -94,7 +117,9 @@ def mark_all_notifications_read(
     """Mark every notification for the current user as read."""
     notifications = (
         db.query(Notification)
-        .filter(Notification.user_id == current_user.id, Notification.is_read.is_(False))
+        .filter(
+            Notification.user_id == current_user.id, Notification.is_read.is_(False)
+        )
         .all()
     )
     count = 0
@@ -120,15 +145,17 @@ async def websocket_notifications(websocket: WebSocket):
         return
 
     db = SessionLocal()
+    user_id = None
     try:
         user = get_user_from_token(token, db)
         user_id = user.id
     except Exception:
-        db.close()
-        await websocket.close(code=4401, reason="Invalid or expired token")
-        return
+        logger.debug("Notification WebSocket authentication failed", exc_info=True)
     finally:
         db.close()
+    if user_id is None:
+        await websocket.close(code=4401, reason="Invalid or expired token")
+        return
 
     await manager.connect(websocket, user_id, subprotocol="bearer")
     try:
@@ -137,4 +164,5 @@ async def websocket_notifications(websocket: WebSocket):
     except WebSocketDisconnect:
         manager.disconnect(websocket, user_id)
     except Exception:
+        logger.debug("Notification WebSocket failed", exc_info=True)
         manager.disconnect(websocket, user_id)

@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -10,12 +9,12 @@ class NotificationResponse(BaseModel):
     notification_type: str
     title: str
     message: str
-    related_entity_type: Optional[str] = None
-    related_entity_id: Optional[int] = None
-    notification_metadata: Optional[dict] = None
+    related_entity_type: str | None = None
+    related_entity_id: int | None = None
+    notification_metadata: dict | None = None
     is_read: bool
-    read_at: Optional[datetime] = None
-    created_at: Optional[datetime] = None
+    read_at: datetime | None = None
+    created_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

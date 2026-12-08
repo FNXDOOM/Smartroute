@@ -1,20 +1,32 @@
 import asyncio
 import json
+import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import List
+from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 
+from config import ALLOWED_ORIGINS, TRACKING_BROADCAST_INTERVAL_SECONDS
 from database import SessionLocal, get_db
-from models.tracking_event import TrackingEvent
+from models.ride_request import RideRequest
 from models.route_plan import RoutePlan
 from models.route_waypoint import RouteWaypointRecord
-from models.ride_request import RideRequest
-from models.virtual_stop import VirtualStop
+from models.tracking_event import TrackingEvent
 from models.user import User
 from models.vehicle import Vehicle
+from models.virtual_stop import VirtualStop
 from schemas.tracking import (
     TrackingEventResponse,
     TrackingFeedResponse,
@@ -23,14 +35,19 @@ from schemas.tracking import (
 )
 from services import route_plan_meta
 from services.notifications import create_notification, create_notifications_for_users
-from services.websocket_hub import accept_connection, fan_out
 from services.stadia_client import extract_route_details, map_match
-from utils.auth_utils import get_current_driver_user, get_user_from_token, get_websocket_token
-from config import ALLOWED_ORIGINS, TRACKING_BROADCAST_INTERVAL_SECONDS
+from services.websocket_hub import accept_connection, fan_out
+from utils.auth_utils import (
+    get_current_driver_user,
+    get_user_from_token,
+    get_websocket_token,
+)
 from utils.ride_scope import LIVE_MODE
 from utils.ride_states import RIDE_IN_PIPELINE_STATUSES
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+VehicleRow = Row[tuple[int, str, str, float | None, float | None, str | None]]
 
 
 @dataclass
@@ -42,16 +59,18 @@ class TrackingConnection:
 
 class ConnectionManager:
     def __init__(self):
-        self.active_connections: List[TrackingConnection] = []
+        self.active_connections: list[TrackingConnection] = []
         self.last_vehicle_state: dict[int, tuple] = {}
-        self.last_event_cursor = None
+        self.last_event_cursor: datetime | None = None
         self.last_sent_at = 0.0
 
     @property
     def active_count(self) -> int:
         return len(self.active_connections)
 
-    async def connect(self, websocket: WebSocket, user_id: int, role: str) -> TrackingConnection:
+    async def connect(
+        self, websocket: WebSocket, user_id: int, role: str
+    ) -> TrackingConnection:
         # Flutter omits bearer; accept without subprotocol.
         await accept_connection(websocket, "bearer")
         entry = TrackingConnection(websocket, user_id, role)
@@ -59,13 +78,19 @@ class ConnectionManager:
         return entry
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections = [entry for entry in self.active_connections if entry.websocket is not websocket]
+        self.active_connections = [
+            entry
+            for entry in self.active_connections
+            if entry.websocket is not websocket
+        ]
 
     def mark_vehicle_sent(self, vehicle, event=None) -> None:
         """Record a push-on-update so the loop does not resend vehicle or event."""
         self.last_vehicle_state[vehicle.id] = _vehicle_state_value(vehicle)
         created_at = getattr(event, "created_at", None)
-        if created_at and (self.last_event_cursor is None or created_at > self.last_event_cursor):
+        if created_at and (
+            self.last_event_cursor is None or created_at > self.last_event_cursor
+        ):
             self.last_event_cursor = created_at
 
     async def send_initial_snapshot(self, entry: TrackingConnection) -> None:
@@ -78,24 +103,46 @@ class ConnectionManager:
         finally:
             db.close()
 
-    async def _send_snapshot(self, entry: TrackingConnection, db: Session, vehicles, events) -> None:
+    async def _send_snapshot(
+        self, entry: TrackingConnection, db: Session, vehicles, events
+    ) -> None:
         if not await self._still_authorized(entry, db):
             return
         visible_vehicle_ids, visible_ride_ids = _visible_tracking_ids(db, entry)
-        visible_vehicles = vehicles if entry.role == "admin" else [
-            vehicle for vehicle in vehicles if vehicle.id in visible_vehicle_ids
-        ]
-        visible_events = events if entry.role == "admin" else [
-            event for event in events
-            if event.vehicle_id in visible_vehicle_ids or event.ride_request_id in visible_ride_ids
-        ]
-        await entry.websocket.send_text(json.dumps({
-            "type": "tracking_snapshot",
-            "vehicles": [_serialize_vehicle(vehicle) for vehicle in visible_vehicles],
-            "events": [_serialize_event(event) for event in visible_events],
-        }, default=str))
+        visible_vehicles = (
+            vehicles
+            if entry.role == "admin"
+            else [vehicle for vehicle in vehicles if vehicle.id in visible_vehicle_ids]
+        )
+        visible_events = (
+            events
+            if entry.role == "admin"
+            else [
+                event
+                for event in events
+                if event.vehicle_id in visible_vehicle_ids
+                or event.ride_request_id in visible_ride_ids
+            ]
+        )
+        await entry.websocket.send_text(
+            json.dumps(
+                {
+                    "type": "tracking_snapshot",
+                    "vehicles": [
+                        _serialize_vehicle(vehicle) for vehicle in visible_vehicles
+                    ],
+                    "events": [_serialize_event(event) for event in visible_events],
+                },
+                default=str,
+            )
+        )
 
-    async def broadcast_snapshot(self, db: Session, vehicles: list[Vehicle], events: list[TrackingEvent]):
+    async def broadcast_snapshot(
+        self,
+        db: Session,
+        vehicles: Sequence[Vehicle | VehicleRow],
+        events: list[TrackingEvent],
+    ):
         """Broadcast the latest tracking snapshot to all clients."""
         for entry in await fan_out(
             self.active_connections,
@@ -103,24 +150,37 @@ class ConnectionManager:
         ):
             self.disconnect(entry.websocket)
 
-    async def _send_vehicle_update(self, entry: TrackingConnection, db: Session, vehicle: dict, event: dict) -> None:
+    async def _send_vehicle_update(
+        self, entry: TrackingConnection, db: Session, vehicle: dict, event: dict
+    ) -> None:
         if not await self._still_authorized(entry, db):
             return
         visible_vehicle_ids, _ = _visible_tracking_ids(db, entry)
         if entry.role != "admin" and vehicle["id"] not in visible_vehicle_ids:
             return
-        await entry.websocket.send_text(json.dumps({
-            "type": "vehicle_location_update",
-            "vehicle": vehicle,
-            "event": event,
-        }, default=str))
+        await entry.websocket.send_text(
+            json.dumps(
+                {
+                    "type": "vehicle_location_update",
+                    "vehicle": vehicle,
+                    "event": event,
+                },
+                default=str,
+            )
+        )
 
     async def _still_authorized(self, entry: TrackingConnection, db: Session) -> bool:
         if entry not in self.active_connections:
             return False
-        row = db.query(User.role, User.driver_status).filter(User.id == entry.user_id).first()
-        if row is not None and row.role == entry.role and (
-            row.role != "driver" or row.driver_status == "active"
+        row = (
+            db.query(User.role, User.driver_status)
+            .filter(User.id == entry.user_id)
+            .first()
+        )
+        if (
+            row is not None
+            and row.role == entry.role
+            and (row.role != "driver" or row.driver_status == "active")
         ):
             return True
         self.disconnect(entry.websocket)
@@ -133,7 +193,9 @@ class ConnectionManager:
         try:
             for entry in await fan_out(
                 self.active_connections,
-                lambda connection: self._send_vehicle_update(connection, db, vehicle, event),
+                lambda connection: self._send_vehicle_update(
+                    connection, db, vehicle, event
+                ),
             ):
                 self.disconnect(entry.websocket)
         finally:
@@ -167,31 +229,45 @@ def _vehicle_state(vehicles) -> dict[int, tuple]:
 
 def latest_tracking_events_query(db: Session, limit: int = 10):
     """Latest tracking events, shared by initial snapshots and EXPLAIN."""
-    return db.query(TrackingEvent).order_by(TrackingEvent.created_at.desc()).limit(limit)
+    return (
+        db.query(TrackingEvent).order_by(TrackingEvent.created_at.desc()).limit(limit)
+    )
 
 
-def _visible_tracking_ids(db: Session, entry: TrackingConnection) -> tuple[set[int], set[int]]:
+def _visible_tracking_ids(
+    db: Session, entry: TrackingConnection
+) -> tuple[set[int], set[int]]:
     """Return vehicle and ride IDs visible to a tracking connection."""
     if entry.role == "admin":
         return set(), set()
 
     if entry.role == "driver":
         vehicle_ids = {
-            vehicle_id for (vehicle_id,) in db.query(Vehicle.id)
-            .filter(Vehicle.mode == LIVE_MODE, Vehicle.driver_user_id == entry.user_id).all()
+            vehicle_id
+            for (vehicle_id,) in db.query(Vehicle.id)
+            .filter(Vehicle.mode == LIVE_MODE, Vehicle.driver_user_id == entry.user_id)
+            .all()
         }
         return vehicle_ids, set()
 
-    rides = db.query(RideRequest).filter(
-        RideRequest.user_id == entry.user_id,
-        RideRequest.mode == LIVE_MODE,
-        RideRequest.status.in_(RIDE_IN_PIPELINE_STATUSES),
-    ).all()
+    rides = (
+        db.query(RideRequest)
+        .filter(
+            RideRequest.user_id == entry.user_id,
+            RideRequest.mode == LIVE_MODE,
+            RideRequest.status.in_(RIDE_IN_PIPELINE_STATUSES),
+        )
+        .all()
+    )
     ride_ids = {ride.id for ride in rides}
     if not ride_ids:
         return set(), set()
 
-    waypoints = db.query(RouteWaypointRecord).filter(RouteWaypointRecord.passenger_ids.isnot(None)).all()
+    waypoints = (
+        db.query(RouteWaypointRecord)
+        .filter(RouteWaypointRecord.passenger_ids.isnot(None))
+        .all()
+    )
     route_plan_ids = {
         waypoint.route_plan_id
         for waypoint in waypoints
@@ -200,8 +276,10 @@ def _visible_tracking_ids(db: Session, entry: TrackingConnection) -> tuple[set[i
     if not route_plan_ids:
         return set(), ride_ids
     vehicle_ids = {
-        vehicle_id for (vehicle_id,) in db.query(RoutePlan.vehicle_id)
-        .filter(RoutePlan.id.in_(route_plan_ids)).all()
+        vehicle_id
+        for (vehicle_id,) in db.query(RoutePlan.vehicle_id)
+        .filter(RoutePlan.id.in_(route_plan_ids))
+        .all()
     }
     return vehicle_ids, ride_ids
 
@@ -238,11 +316,25 @@ def _serialize_event(event: TrackingEvent) -> dict:
     }
 
 
-def _get_snapshot(db: Session, limit: int = 20) -> tuple[list[VehicleSnapshot], list[TrackingEventResponse]]:
+def _get_snapshot(
+    db: Session, limit: int = 20
+) -> tuple[list[VehicleSnapshot], list[TrackingEventResponse]]:
     """Build the current vehicle tracking snapshot."""
-    vehicles = db.query(Vehicle).filter(Vehicle.mode == LIVE_MODE).order_by(Vehicle.id.asc()).all()
-    events = db.query(TrackingEvent).order_by(TrackingEvent.created_at.desc()).limit(limit).all()
-    vehicle_snapshots = [VehicleSnapshot.model_validate(vehicle) for vehicle in vehicles]
+    vehicles = (
+        db.query(Vehicle)
+        .filter(Vehicle.mode == LIVE_MODE)
+        .order_by(Vehicle.id.asc())
+        .all()
+    )
+    events = (
+        db.query(TrackingEvent)
+        .order_by(TrackingEvent.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    vehicle_snapshots = [
+        VehicleSnapshot.model_validate(vehicle) for vehicle in vehicles
+    ]
     event_responses = [TrackingEventResponse.model_validate(event) for event in events]
     return vehicle_snapshots, event_responses
 
@@ -256,7 +348,12 @@ async def broadcast_once() -> bool:
         vehicles = _vehicle_rows(db)
         state = _vehicle_state(vehicles)
         if manager.last_event_cursor is None:
-            events = db.query(TrackingEvent).order_by(TrackingEvent.created_at.desc()).limit(10).all()
+            events = (
+                db.query(TrackingEvent)
+                .order_by(TrackingEvent.created_at.desc())
+                .limit(10)
+                .all()
+            )
         else:
             events = (
                 db.query(TrackingEvent)
@@ -271,11 +368,14 @@ async def broadcast_once() -> bool:
             return False
         await manager.broadcast_snapshot(db, vehicles, events)
         manager.last_vehicle_state = state
-        if events:
-            manager.last_event_cursor = max(event.created_at for event in events)
+        timestamps = (
+            event.created_at for event in events if event.created_at is not None
+        )
+        manager.last_event_cursor = max(timestamps, default=manager.last_event_cursor)
         manager.last_sent_at = now
         return True
     except Exception:
+        logger.debug("Tracking snapshot broadcast failed", exc_info=True)
         return False
     finally:
         db.close()
@@ -306,13 +406,30 @@ def get_tracking_feed(
     if current_user.role == "admin":
         vehicles, events = _get_snapshot(db, limit=limit)
     else:
-        vehicles = db.query(Vehicle).filter(Vehicle.mode == LIVE_MODE, Vehicle.driver_user_id == current_user.id).order_by(Vehicle.id.asc()).all()
+        vehicles = (
+            db.query(Vehicle)
+            .filter(
+                Vehicle.mode == LIVE_MODE, Vehicle.driver_user_id == current_user.id
+            )
+            .order_by(Vehicle.id.asc())
+            .all()
+        )
         vehicle_ids = {vehicle.id for vehicle in vehicles}
-        events = db.query(TrackingEvent).filter(TrackingEvent.vehicle_id.in_(vehicle_ids)).order_by(TrackingEvent.created_at.desc()).limit(limit).all() if vehicle_ids else []
-    return TrackingFeedResponse(status="ok", vehicles=vehicles, events=events)
+        events = (
+            db.query(TrackingEvent)
+            .filter(TrackingEvent.vehicle_id.in_(vehicle_ids))
+            .order_by(TrackingEvent.created_at.desc())
+            .limit(limit)
+            .all()
+            if vehicle_ids
+            else []
+        )
+    return TrackingFeedResponse.model_validate(
+        {"status": "ok", "vehicles": vehicles, "events": events}
+    )
 
 
-@router.get("/events", response_model=List[TrackingEventResponse])
+@router.get("/events", response_model=list[TrackingEventResponse])
 def list_tracking_events(
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -321,10 +438,30 @@ def list_tracking_events(
     """Return recent tracking events for a vehicle."""
 
     if current_user.role == "admin":
-        events = db.query(TrackingEvent).order_by(TrackingEvent.created_at.desc()).limit(limit).all()
+        events = (
+            db.query(TrackingEvent)
+            .order_by(TrackingEvent.created_at.desc())
+            .limit(limit)
+            .all()
+        )
     else:
-        vehicle_ids = [vehicle_id for (vehicle_id,) in db.query(Vehicle.id).filter(Vehicle.mode == LIVE_MODE, Vehicle.driver_user_id == current_user.id).all()]
-        events = db.query(TrackingEvent).filter(TrackingEvent.vehicle_id.in_(vehicle_ids)).order_by(TrackingEvent.created_at.desc()).limit(limit).all() if vehicle_ids else []
+        vehicle_ids = [
+            vehicle_id
+            for (vehicle_id,) in db.query(Vehicle.id)
+            .filter(
+                Vehicle.mode == LIVE_MODE, Vehicle.driver_user_id == current_user.id
+            )
+            .all()
+        ]
+        events = (
+            db.query(TrackingEvent)
+            .filter(TrackingEvent.vehicle_id.in_(vehicle_ids))
+            .order_by(TrackingEvent.created_at.desc())
+            .limit(limit)
+            .all()
+            if vehicle_ids
+            else []
+        )
     return [TrackingEventResponse.model_validate(event) for event in events]
 
 
@@ -339,9 +476,14 @@ async def update_vehicle_location(
 
     vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
     if not vehicle:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+        )
     if current_user.role == "driver" and vehicle.driver_user_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vehicle is not assigned to this driver")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Vehicle is not assigned to this driver",
+        )
 
     matched_lat = payload.lat
     matched_lng = payload.lng
@@ -357,8 +499,7 @@ async def update_vehicle_location(
         .all()
     )
     trace = [
-        {"lat": event.lat, "lon": event.lng}
-        for event in reversed(recent_events)
+        {"lat": event.lat, "lon": event.lng} for event in reversed(recent_events)
     ] + [{"lat": payload.lat, "lon": payload.lng}]
     map_matched = False
     if len(trace) >= 2:
@@ -394,13 +535,23 @@ async def update_vehicle_location(
 
     passenger_user_ids = []
     if vehicle.assigned_route_id:
-        route_plan = db.query(RoutePlan).filter(RoutePlan.route_id == vehicle.assigned_route_id).first()
+        route_plan = (
+            db.query(RoutePlan)
+            .filter(RoutePlan.route_id == vehicle.assigned_route_id)
+            .first()
+        )
         if route_plan:
             assigned_stop_ids = route_plan_meta.assigned_stop_ids(route_plan)
             if assigned_stop_ids:
-                virtual_stops = db.query(VirtualStop).filter(VirtualStop.id.in_(assigned_stop_ids)).all()
+                virtual_stops = (
+                    db.query(VirtualStop)
+                    .filter(VirtualStop.id.in_(assigned_stop_ids))
+                    .all()
+                )
                 for virtual_stop in virtual_stops:
-                    passenger_user_ids.extend(request.user_id for request in virtual_stop.ride_requests)
+                    passenger_user_ids.extend(
+                        request.user_id for request in virtual_stop.ride_requests
+                    )
         passenger_user_ids = sorted(set(passenger_user_ids))
 
     if passenger_user_ids:
@@ -440,7 +591,11 @@ async def update_vehicle_location(
 
     # Scoped push-on-update; mark vehicle and event cursor sent.
     manager.mark_vehicle_sent(vehicle, event)
-    asyncio.create_task(manager.broadcast_vehicle_update(_serialize_vehicle(vehicle), _serialize_event(event)))
+    asyncio.create_task(
+        manager.broadcast_vehicle_update(
+            _serialize_vehicle(vehicle), _serialize_event(event)
+        )
+    )
 
     return VehicleSnapshot.model_validate(vehicle)
 
@@ -461,7 +616,11 @@ async def websocket_endpoint(websocket: WebSocket):
     db = SessionLocal()
     try:
         user = get_user_from_token(token, db)
+    except HTTPException:
+        await websocket.close(code=4401, reason="Invalid or expired token")
+        return
     except Exception:
+        logger.debug("Tracking authentication failed unexpectedly", exc_info=True)
         await websocket.close(code=4401, reason="Invalid or expired token")
         return
     finally:
@@ -479,4 +638,5 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         manager.disconnect(websocket)
     except Exception:
+        logger.debug("Tracking WebSocket failed", exc_info=True)
         manager.disconnect(websocket)

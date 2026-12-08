@@ -1,9 +1,15 @@
-from sqlalchemy import create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
-from sqlalchemy.types import String
-from sqlalchemy import inspect, text
+import logging
+from collections.abc import Callable, Iterator
+
 from geoalchemy2 import Geometry
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.types import String
+
 from config import DATABASE_URL, DB_MAX_OVERFLOW, DB_POOL_SIZE, DB_POOL_TIMEOUT
+
+logger = logging.getLogger(__name__)
 
 if not DATABASE_URL:
     raise RuntimeError(
@@ -37,19 +43,26 @@ except Exception as exc:
     ) from exc
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+
+
+class Base(DeclarativeBase):
+    pass
 
 
 PortableGeometry = (
-    Geometry("POINT", srid=4326)
-    if DATABASE_URL.startswith("postgresql")
-    else String()
+    Geometry("POINT", srid=4326) if DATABASE_URL.startswith("postgresql") else String()
 )
 
 
 # create_all skips existing tables, so a new model column is missing from an old table until backfilled.
 # One ordered list, used by both the create path and startup, so a column is added in exactly one place.
-_RIDE_SCOPED_TABLES = ("ride_requests", "cluster_runs", "route_plans", "virtual_stops", "vehicles")
+_RIDE_SCOPED_TABLES = (
+    "ride_requests",
+    "cluster_runs",
+    "route_plans",
+    "virtual_stops",
+    "vehicles",
+)
 
 
 def _ride_scoped_backfill(table: str):
@@ -62,7 +75,9 @@ def _ride_scoped_backfill(table: str):
     )
 
 
-def postgres_backfill_statements(*, table_exists, column_exists):
+def postgres_backfill_statements(
+    *, table_exists: Callable[[str], bool], column_exists: Callable[[str, str], bool]
+) -> Iterator[str]:
     """Ordered backfill DDL; the existence callables skip a half-built DB and put the mode -> ride_mode rename before the add."""
     if table_exists("users"):
         yield "ALTER TABLE users ADD COLUMN IF NOT EXISTS clerk_user_id VARCHAR"
@@ -110,33 +125,38 @@ def postgres_backfill_statements(*, table_exists, column_exists):
         )
 
 
-def drop_db_tables(bind_engine=None):
+def drop_db_tables(bind_engine: Engine | None = None) -> None:
     """Drop tables; ignore Spatialite errors."""
     target_engine = bind_engine or engine
     try:
         Base.metadata.drop_all(bind=target_engine)
     except Exception:
+        logger.debug("Bulk table drop failed; trying each table", exc_info=True)
         for table in reversed(Base.metadata.sorted_tables):
             try:
                 table.drop(bind=target_engine, checkfirst=True)
             except Exception:
-                pass
+                logger.debug("Could not drop table %s", table.name, exc_info=True)
 
 
-def create_db_tables(bind_engine=None):
+def create_db_tables(bind_engine: Engine | None = None) -> None:
     """Create tables for configured DB."""
     target_engine = bind_engine or engine
     try:
         Base.metadata.create_all(bind=target_engine)
     except Exception as e:
-        if "RecoverGeometryColumn" in str(e) or "spatialite" in str(e).lower() or "sqlite" in target_engine.dialect.name:
+        if (
+            "RecoverGeometryColumn" in str(e)
+            or "spatialite" in str(e).lower()
+            or "sqlite" in target_engine.dialect.name
+        ):
             for table in Base.metadata.tables.values():
                 try:
                     table.create(bind=target_engine, checkfirst=True)
                 except Exception:
-                    pass
+                    logger.debug("Could not create table %s", table.name, exc_info=True)
         else:
-            raise e
+            raise
 
     # Backfill columns; create_all skips existing tables.
     if target_engine.dialect.name == "postgresql":
@@ -173,72 +193,113 @@ def create_db_tables(bind_engine=None):
         if "users" in existing_tables:
             if "clerk_user_id" not in columns:
                 with target_engine.begin() as connection:
-                    connection.execute(text("ALTER TABLE users ADD COLUMN clerk_user_id VARCHAR"))
+                    connection.execute(
+                        text("ALTER TABLE users ADD COLUMN clerk_user_id VARCHAR")
+                    )
             if "driver_status" not in columns:
                 with target_engine.begin() as connection:
-                    connection.execute(text("ALTER TABLE users ADD COLUMN driver_status VARCHAR NOT NULL DEFAULT 'active'"))
+                    connection.execute(
+                        text(
+                            "ALTER TABLE users ADD COLUMN driver_status VARCHAR NOT NULL DEFAULT 'active'"
+                        )
+                    )
             if "driver_last_seen_at" not in _sqlite_columns("users"):
                 with target_engine.begin() as connection:
-                    connection.execute(text("ALTER TABLE users ADD COLUMN driver_last_seen_at DATETIME"))
+                    connection.execute(
+                        text(
+                            "ALTER TABLE users ADD COLUMN driver_last_seen_at DATETIME"
+                        )
+                    )
             # Indexes independently of whether columns were newly added.
             if "clerk_user_id" in _sqlite_columns("users"):
                 with target_engine.begin() as connection:
-                    connection.execute(text(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_clerk_user_id "
-                        "ON users (clerk_user_id) WHERE clerk_user_id IS NOT NULL"
-                    ))
+                    connection.execute(
+                        text(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_clerk_user_id "
+                            "ON users (clerk_user_id) WHERE clerk_user_id IS NOT NULL"
+                        )
+                    )
         vehicle_columns = _sqlite_columns("vehicles")
         if "vehicles" in existing_tables:
             if "driver_user_id" not in vehicle_columns:
                 with target_engine.begin() as connection:
-                    connection.execute(text("ALTER TABLE vehicles ADD COLUMN driver_user_id INTEGER"))
+                    connection.execute(
+                        text("ALTER TABLE vehicles ADD COLUMN driver_user_id INTEGER")
+                    )
             if "driver_user_id" in _sqlite_columns("vehicles"):
                 with target_engine.begin() as connection:
-                    connection.execute(text(
-                        "CREATE INDEX IF NOT EXISTS ix_vehicles_driver_user_id "
-                        "ON vehicles (driver_user_id)"
-                    ))
-        for table in ("ride_requests", "cluster_runs", "route_plans", "virtual_stops", "vehicles"):
+                    connection.execute(
+                        text(
+                            "CREATE INDEX IF NOT EXISTS ix_vehicles_driver_user_id "
+                            "ON vehicles (driver_user_id)"
+                        )
+                    )
+        for table in (
+            "ride_requests",
+            "cluster_runs",
+            "route_plans",
+            "virtual_stops",
+            "vehicles",
+        ):
             if table not in existing_tables:
                 continue
             columns = _sqlite_columns(table)
             with target_engine.begin() as connection:
                 if "ride_mode" not in columns and "mode" in columns:
-                    connection.execute(text(f"ALTER TABLE {table} RENAME COLUMN mode TO ride_mode"))
+                    connection.execute(
+                        text(f"ALTER TABLE {table} RENAME COLUMN mode TO ride_mode")
+                    )
                     columns.remove("mode")
                     columns.add("ride_mode")
                 if "ride_mode" not in columns:
-                    connection.execute(text(
-                        f"ALTER TABLE {table} ADD COLUMN ride_mode VARCHAR NOT NULL DEFAULT 'live'"
-                    ))
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {table} ADD COLUMN ride_mode VARCHAR NOT NULL DEFAULT 'live'"
+                        )
+                    )
                 if "demo_run_id" not in columns:
-                    connection.execute(text(
-                        f"ALTER TABLE {table} ADD COLUMN demo_run_id VARCHAR"
-                    ))
-                connection.execute(text(
-                    f"CREATE INDEX IF NOT EXISTS ix_{table}_ride_mode ON {table} (ride_mode)"
-                ))
-                connection.execute(text(
-                    f"CREATE INDEX IF NOT EXISTS ix_{table}_demo_run_id ON {table} (demo_run_id)"
-                ))
-
+                    connection.execute(
+                        text(f"ALTER TABLE {table} ADD COLUMN demo_run_id VARCHAR")
+                    )
+                connection.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS ix_{table}_ride_mode ON {table} (ride_mode)"
+                    )
+                )
+                connection.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS ix_{table}_demo_run_id ON {table} (demo_run_id)"
+                    )
+                )
 
         ride_request_columns = _sqlite_columns("ride_requests")
-        if "ride_requests" in existing_tables and "is_shared" not in ride_request_columns:
+        if (
+            "ride_requests" in existing_tables
+            and "is_shared" not in ride_request_columns
+        ):
             with target_engine.begin() as connection:
-                connection.execute(text(
-                    "ALTER TABLE ride_requests ADD COLUMN is_shared BOOLEAN NOT NULL DEFAULT 1"
-                ))
-        if "ride_requests" in existing_tables and "is_shared" in _sqlite_columns("ride_requests"):
+                connection.execute(
+                    text(
+                        "ALTER TABLE ride_requests ADD COLUMN is_shared BOOLEAN NOT NULL DEFAULT 1"
+                    )
+                )
+        if "ride_requests" in existing_tables and "is_shared" in _sqlite_columns(
+            "ride_requests"
+        ):
             with target_engine.begin() as connection:
-                connection.execute(text(
-                    "CREATE INDEX IF NOT EXISTS ix_ride_requests_is_shared ON ride_requests (is_shared)"
-                ))
-        if "ride_requests" in existing_tables and "carpool_status" not in _sqlite_columns("ride_requests"):
+                connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_ride_requests_is_shared ON ride_requests (is_shared)"
+                    )
+                )
+        if (
+            "ride_requests" in existing_tables
+            and "carpool_status" not in _sqlite_columns("ride_requests")
+        ):
             with target_engine.begin() as connection:
-                connection.execute(text(
-                    "ALTER TABLE ride_requests ADD COLUMN carpool_status VARCHAR"
-                ))
+                connection.execute(
+                    text("ALTER TABLE ride_requests ADD COLUMN carpool_status VARCHAR")
+                )
 
 
 # Idempotent additive Postgres migrations, run at API and worker startup so a skipped
@@ -252,21 +313,33 @@ def create_db_tables(bind_engine=None):
 _STARTUP_MIGRATION_LOCK_KEY = 0x5A1D0001
 
 
-def _pg_table_exists(connection, table: str) -> bool:
-    return connection.execute(text(
-        "SELECT 1 FROM information_schema.tables "
-        "WHERE table_schema = current_schema() AND table_name = :table"
-    ), {"table": table}).first() is not None
+def _pg_table_exists(connection: Connection, table: str) -> bool:
+    return (
+        connection.execute(
+            text(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name = :table"
+            ),
+            {"table": table},
+        ).first()
+        is not None
+    )
 
 
-def _pg_column_exists(connection, table: str, column: str) -> bool:
-    return connection.execute(text(
-        "SELECT 1 FROM information_schema.columns "
-        "WHERE table_schema = current_schema() AND table_name = :table AND column_name = :column"
-    ), {"table": table, "column": column}).first() is not None
+def _pg_column_exists(connection: Connection, table: str, column: str) -> bool:
+    return (
+        connection.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = :table AND column_name = :column"
+            ),
+            {"table": table, "column": column},
+        ).first()
+        is not None
+    )
 
 
-def run_startup_migrations(bind_engine=None) -> None:
+def run_startup_migrations(bind_engine: Engine | None = None) -> None:
     """Apply additive schema backfills at startup (Postgres only)."""
     target_engine = bind_engine or engine
     if target_engine.dialect.name != "postgresql":
@@ -279,12 +352,14 @@ def run_startup_migrations(bind_engine=None) -> None:
         )
         for statement in postgres_backfill_statements(
             table_exists=lambda table: _pg_table_exists(connection, table),
-            column_exists=lambda table, column: _pg_column_exists(connection, table, column),
+            column_exists=lambda table, column: _pg_column_exists(
+                connection, table, column
+            ),
         ):
             connection.execute(text(statement))
 
 
-def get_db():
+def get_db() -> Iterator[Session]:
     """Yield a database session and close it afterward."""
     db = SessionLocal()
     try:

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import List
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -25,13 +25,15 @@ from utils.auth_utils import (
     normalize_email,
     verify_password,
 )
-from utils.ride_states import VEHICLE_OFFLINE, VEHICLE_IDLE
 from utils.ride_scope import LIVE_MODE
+from utils.ride_states import VEHICLE_IDLE, VEHICLE_OFFLINE
 
 router = APIRouter()
 
 
-@router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED
+)
 def register_local_user(register_in: UserRegister, db: Session = Depends(get_db)):
     """Mobile signup; always passenger."""
     email = normalize_email(register_in.email)
@@ -92,9 +94,13 @@ def update_driver_presence(
 ):
     """Record that an active driver has the driver app open."""
     if current_user.role != "driver":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Driver access required"
+        )
     if current_user.driver_status != "active":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Driver is not active")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Driver is not active"
+        )
     current_user.driver_last_seen_at = datetime.now(timezone.utc)
     # Opening the approved driver's app makes their unassigned live vehicle
     # available. Never reset an active route or touch presentation vehicles.
@@ -163,19 +169,26 @@ def apply_for_driver(
     """Apply for driver role."""
     plate = apply_in.license_plate.strip().upper()
     if not plate:
-        raise HTTPException(status_code=400, detail="Vehicle license plate must not be empty.")
+        raise HTTPException(
+            status_code=400, detail="Vehicle license plate must not be empty."
+        )
 
     preserve_review_status = (
-        current_user.role == "driver" and current_user.driver_status in {"active", "suspended"}
+        current_user.role == "driver"
+        and current_user.driver_status in {"active", "suspended"}
     )
     current_user.role = "driver"
     if not preserve_review_status:
         # New applicants need review; reapplying must not change approval or suspension.
         current_user.driver_status = "pending_verification"
 
-    existing_vehicle = db.query(Vehicle).filter(Vehicle.driver_user_id == current_user.id).first()
+    existing_vehicle = (
+        db.query(Vehicle).filter(Vehicle.driver_user_id == current_user.id).first()
+    )
     if not existing_vehicle:
-        duplicate_plate = db.query(Vehicle).filter(Vehicle.license_plate == plate).first()
+        duplicate_plate = (
+            db.query(Vehicle).filter(Vehicle.license_plate == plate).first()
+        )
         if duplicate_plate:
             raise HTTPException(
                 status_code=400,
@@ -211,7 +224,9 @@ def apply_for_driver(
         sync_clerk_user_metadata(
             current_user.clerk_user_id,
             {
-                "role": "pending" if current_user.driver_status == "pending_verification" else current_user.role,
+                "role": "pending"
+                if current_user.driver_status == "pending_verification"
+                else current_user.role,
                 "driver_status": current_user.driver_status,
                 "license_plate": plate,
             },
@@ -220,7 +235,7 @@ def apply_for_driver(
     return current_user
 
 
-@router.get("/drivers/pending", response_model=List[UserResponse])
+@router.get("/drivers/pending", response_model=list[UserResponse])
 def list_pending_drivers(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_admin_user),
@@ -260,7 +275,10 @@ def verify_driver(
     if target.clerk_user_id:
         # Sync confirmed driver state.
         vehicle = db.query(Vehicle).filter(Vehicle.driver_user_id == target.id).first()
-        confirmed_metadata = {"role": target.role, "driver_status": target.driver_status}
+        confirmed_metadata = {
+            "role": target.role,
+            "driver_status": target.driver_status,
+        }
         if vehicle:
             confirmed_metadata["license_plate"] = vehicle.license_plate
         sync_clerk_user_metadata(target.clerk_user_id, confirmed_metadata)
@@ -277,11 +295,17 @@ def update_user_role(
 ):
     """Change user role. Admin only."""
     if current_user.role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can change user roles.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins can change user roles.",
+        )
 
     allowed_roles = {"passenger", "driver", "admin"}
     if role not in allowed_roles:
-        raise HTTPException(status_code=400, detail=f"Invalid role. Must be one of: {', '.join(sorted(allowed_roles))}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid role. Must be one of: {', '.join(sorted(allowed_roles))}",
+        )
 
     target = db.query(User).filter(User.id == user_id).first()
     if not target:

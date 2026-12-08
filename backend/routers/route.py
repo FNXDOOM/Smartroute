@@ -1,5 +1,3 @@
-from typing import List
-
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
@@ -20,23 +18,29 @@ from schemas.route import (
     RouteWaypoint,
     VRPRequest,
 )
+from services import route_plan_meta
+from services.carpool_lifecycle import (
+    CarpoolRefused,
+    CarpoolRun,
+    reconcile_reoptimization_run,
+    settle_carpool_run,
+)
+from services.notifications import create_notification, create_notifications_for_users
 from services.routing.shared_route_builder import (
     build_shared_routes,
     persist_shared_route,
     resolve_route_geometry,
 )
-from services import route_plan_meta
-from services.carpool_lifecycle import (
-    CarpoolRefused,
-    CarpoolRun,
-    settle_carpool_run,
-    reconcile_reoptimization_run,
-)
-from services.notifications import create_notification, create_notifications_for_users
 from utils.auth_utils import ensure_active_driver, get_current_user
 from utils.carpool_status import CARPOOL_IN_TRANSIT
 from utils.ride_scope import LIVE_MODE
-from utils.ride_states import CLOSABLE_ROUTE_STATUSES, LIVE_ROUTE_STATUSES, RIDE_COMPLETED, RIDE_IN_PROGRESS, ROUTE_SOLVED
+from utils.ride_states import (
+    CLOSABLE_ROUTE_STATUSES,
+    LIVE_ROUTE_STATUSES,
+    RIDE_COMPLETED,
+    RIDE_IN_PROGRESS,
+    ROUTE_SOLVED,
+)
 
 router = APIRouter()
 
@@ -84,12 +88,18 @@ def _validate_optimize_inputs(db: Session, payload: VRPRequest, current_user: Us
             detail="At least one vehicle is required for route optimization",
         )
     if payload.source_cluster_run_id is not None:
-        cluster_run = db.query(ClusterRun).filter(
-            ClusterRun.id == payload.source_cluster_run_id,
-            ClusterRun.mode == LIVE_MODE,
-        ).first()
+        cluster_run = (
+            db.query(ClusterRun)
+            .filter(
+                ClusterRun.id == payload.source_cluster_run_id,
+                ClusterRun.mode == LIVE_MODE,
+            )
+            .first()
+        )
         if not cluster_run:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cluster run not found")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Cluster run not found"
+            )
 
     vehicle_query = db.query(Vehicle).filter(Vehicle.id.in_(payload.vehicle_ids))
     if current_user.role == "driver":
@@ -97,26 +107,40 @@ def _validate_optimize_inputs(db: Session, payload: VRPRequest, current_user: Us
     vehicles = vehicle_query.order_by(Vehicle.id.asc()).all()
     if len(vehicles) != len(payload.vehicle_ids):
         found_ids = {vehicle.id for vehicle in vehicles}
-        missing_ids = [vehicle_id for vehicle_id in payload.vehicle_ids if vehicle_id not in found_ids]
+        missing_ids = [
+            vehicle_id
+            for vehicle_id in payload.vehicle_ids
+            if vehicle_id not in found_ids
+        ]
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={"message": "Some vehicles were not found", "missing_vehicle_ids": missing_ids},
+            detail={
+                "message": "Some vehicles were not found",
+                "missing_vehicle_ids": missing_ids,
+            },
         )
 
     if not payload.virtual_stop_ids:
         return vehicles, None
     virtual_stops = (
         db.query(VirtualStop)
-        .filter(VirtualStop.id.in_(payload.virtual_stop_ids), VirtualStop.mode == LIVE_MODE)
+        .filter(
+            VirtualStop.id.in_(payload.virtual_stop_ids), VirtualStop.mode == LIVE_MODE
+        )
         .order_by(VirtualStop.id.asc())
         .all()
     )
     if len(virtual_stops) != len(payload.virtual_stop_ids):
         found_ids = {stop.id for stop in virtual_stops}
-        missing_ids = [stop_id for stop_id in payload.virtual_stop_ids if stop_id not in found_ids]
+        missing_ids = [
+            stop_id for stop_id in payload.virtual_stop_ids if stop_id not in found_ids
+        ]
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail={"message": "Some virtual stops were not found", "missing_virtual_stop_ids": missing_ids},
+            detail={
+                "message": "Some virtual stops were not found",
+                "missing_virtual_stop_ids": missing_ids,
+            },
         )
     return vehicles, virtual_stops
 
@@ -127,7 +151,9 @@ def run_route_optimization(
     """Shared solve path for the sync endpoint and the worker."""
     vehicles, virtual_stops = _validate_optimize_inputs(db, payload, current_user)
     if virtual_stops is None:
-        return OptimizedRouteResponse(status="no_virtual_stops", routes=[], unassigned_stops=[])
+        return OptimizedRouteResponse(
+            status="no_virtual_stops", routes=[], unassigned_stops=[]
+        )
 
     built_routes = build_shared_routes(
         vehicles=vehicles,
@@ -142,8 +168,8 @@ def run_route_optimization(
             unassigned_stops=payload.virtual_stop_ids,
         )
 
-    used_stop_ids: List[int] = []
-    route_solutions: List[RouteSolution] = []
+    used_stop_ids: list[int] = []
+    route_solutions: list[RouteSolution] = []
 
     for built in built_routes:
         actual_vehicle = vehicles[built.vehicle_index]
@@ -186,7 +212,10 @@ def run_route_optimization(
                 },
             )
 
-        if actual_vehicle.driver_user_id and actual_vehicle.driver_user_id != current_user.id:
+        if (
+            actual_vehicle.driver_user_id
+            and actual_vehicle.driver_user_id != current_user.id
+        ):
             create_notification(
                 db,
                 user_id=actual_vehicle.driver_user_id,
@@ -222,7 +251,11 @@ def run_route_optimization(
 
     db.commit()
 
-    unassigned_stops = [stop_id for stop_id in payload.virtual_stop_ids if stop_id not in set(used_stop_ids)]
+    unassigned_stops = [
+        stop_id
+        for stop_id in payload.virtual_stop_ids
+        if stop_id not in set(used_stop_ids)
+    ]
     return OptimizedRouteResponse(
         status=ROUTE_SOLVED,
         routes=route_solutions,
@@ -264,7 +297,9 @@ def get_optimize_job(
         .first()
     )
     if not job:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Job not found"
+        )
     if job.triggered_by_user_id != current_user.id and current_user.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -282,11 +317,13 @@ def get_optimize_job(
 def _route_plan_response(route_plan: RoutePlan) -> RoutePlanResponse:
     """Route plan with its geometry, legs and problem promoted out of metadata."""
     response = RoutePlanResponse.model_validate(route_plan)
-    return response.model_copy(update={
-        "geometry": route_plan_meta.geometry(route_plan),
-        "legs": [RouteLeg(**leg) for leg in route_plan_meta.legs(route_plan)],
-        "problem": route_plan_meta.problem(route_plan),
-    })
+    return response.model_copy(
+        update={
+            "geometry": route_plan_meta.geometry(route_plan),
+            "legs": [RouteLeg(**leg) for leg in route_plan_meta.legs(route_plan)],
+            "problem": route_plan_meta.problem(route_plan),
+        }
+    )
 
 
 @router.get("/history", response_model=RouteHistoryResponse)
@@ -297,7 +334,9 @@ def list_routes(
 ):
     """Return route plans visible to the current user."""
     if current_user.role not in {"admin", "driver"}:
-        raise HTTPException(status_code=403, detail="Only admin or driver users can view route history")
+        raise HTTPException(
+            status_code=403, detail="Only admin or driver users can view route history"
+        )
     ensure_active_driver(current_user)
 
     routes_query = db.query(RoutePlan).filter(
@@ -305,16 +344,13 @@ def list_routes(
         RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
     )
     if current_user.role == "driver":
-        routes_query = routes_query.join(Vehicle, Vehicle.id == RoutePlan.vehicle_id).filter(
+        routes_query = routes_query.join(
+            Vehicle, Vehicle.id == RoutePlan.vehicle_id
+        ).filter(
             Vehicle.driver_user_id == current_user.id,
             Vehicle.assigned_route_id == RoutePlan.route_id,
         )
-    routes = (
-        routes_query
-        .order_by(RoutePlan.created_at.desc())
-        .limit(limit)
-        .all()
-    )
+    routes = routes_query.order_by(RoutePlan.created_at.desc()).limit(limit).all()
     # Repair older carpool routes that completed every ride but never stored the route-level completed state.
     completed_route_ids = []
     repaired = False
@@ -328,7 +364,9 @@ def list_routes(
             completed_route_ids.append(route.route_id)
     if completed_route_ids or repaired:
         db.commit()
-        routes = [route for route in routes if route.route_id not in completed_route_ids]
+        routes = [
+            route for route in routes if route.route_id not in completed_route_ids
+        ]
     return RouteHistoryResponse(
         status="ok",
         routes=[_route_plan_response(route) for route in routes],
@@ -343,19 +381,29 @@ def get_route_history(
 ):
     """Return recently generated route plans."""
     if current_user.role not in {"admin", "driver"}:
-        raise HTTPException(status_code=403, detail="Only admin or driver users can view route history")
+        raise HTTPException(
+            status_code=403, detail="Only admin or driver users can view route history"
+        )
     ensure_active_driver(current_user)
 
-    route_plan = db.query(RoutePlan).filter(
-        RoutePlan.route_id == route_id,
-        RoutePlan.mode == LIVE_MODE,
-    ).first()
+    route_plan = (
+        db.query(RoutePlan)
+        .filter(
+            RoutePlan.route_id == route_id,
+            RoutePlan.mode == LIVE_MODE,
+        )
+        .first()
+    )
     if not route_plan:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Route not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Route not found"
+        )
     if current_user.role == "driver":
         vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
         if not vehicle or vehicle.driver_user_id != current_user.id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Route not found")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Route not found"
+            )
 
     # Plans from the automatic dispatch job carry no road geometry, so a driver opening the map fetches it once and caches it on the plan.
     resolve_route_geometry(db, route_plan)
@@ -483,12 +531,14 @@ def complete_carpool_route(
     """Close a carpool run and release its vehicle; the only endpoint that ends a driver-run, since drop-offs alone never do."""
     ensure_active_driver(current_user)
     try:
-        run = CarpoolRun.open(db, route_id, current_user, statuses=CLOSABLE_ROUTE_STATUSES)
+        run = CarpoolRun.open(
+            db, route_id, current_user, statuses=CLOSABLE_ROUTE_STATUSES
+        )
         completed_now = run.complete()
     except CarpoolRefused as refused:
         raise _carpool_http(refused) from refused
     db.commit()
-    response = {"status": RIDE_COMPLETED, "route_id": route_id}
+    response: dict[str, str | bool] = {"status": RIDE_COMPLETED, "route_id": route_id}
     if not completed_now:
         response["already_completed"] = True
     return response

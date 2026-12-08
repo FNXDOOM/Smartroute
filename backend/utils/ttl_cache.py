@@ -4,7 +4,8 @@ import copy
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 
 class _Miss:
@@ -18,11 +19,13 @@ CACHE_MISS = _Miss()
 class TTLCache:
     """Bounded TTL cache with oldest-first eviction and hit/miss counters."""
 
-    def __init__(self, max_entries: int = 2000, clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self, max_entries: int = 2000, clock: Callable[[], float] = time.monotonic
+    ):
         self.max_entries = max(1, int(max_entries))
         self._clock = clock
         self._lock = threading.Lock()
-        self._entries: "OrderedDict[Any, tuple[float, Any]]" = OrderedDict()
+        self._entries: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
         self.hits = 0
         self.misses = 0
 
@@ -57,4 +60,8 @@ class TTLCache:
     @property
     def stats(self) -> dict:
         with self._lock:
-            return {"hits": self.hits, "misses": self.misses, "entries": len(self._entries)}
+            return {
+                "hits": self.hits,
+                "misses": self.misses,
+                "entries": len(self._entries),
+            }

@@ -1,25 +1,26 @@
-from typing import List, Optional
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from config import APP_ENV
 from database import get_db
-from models.user import User
-from models.ride_request import RideRequest
-from models.route_waypoint import RouteWaypointRecord
-from models.route_plan import RoutePlan
-from models.vehicle import Vehicle
 from models.cluster_run import ClusterRun
-from models.tracking_event import TrackingEvent
 from models.notification import Notification
+from models.ride_request import RideRequest
+from models.route_plan import RoutePlan
+from models.route_waypoint import RouteWaypointRecord
+from models.tracking_event import TrackingEvent
+from models.user import User
+from models.vehicle import Vehicle
 from models.virtual_stop import VirtualStop
 from schemas.ride_request import (
+    DemoSharedBatchCreate,
+    RideRequestBatchCreate,
     RideRequestCreate,
     RideRequestResponse,
     RideRequestStatusUpdate,
-    RideRequestBatchCreate,
-    DemoSharedBatchCreate,
     RideRouteLeg,
     RideRouteResponse,
     RideRouteStop,
@@ -31,11 +32,12 @@ from services.carpool_lifecycle import (
     CarpoolRun,
     cancel_ride,
     detach_ride,
-    route_plan_serving_ride,
     pickup_waypoint_serving_ride,
-    settle_carpool_run,
+    route_plan_serving_ride,
     route_rides,
+    settle_carpool_run,
 )
+from services.clustering.h3_partitioner import get_h3_index
 from services.notifications import create_notification
 from services.routing.shared_route_builder import resolve_route_geometry
 from utils.auth_utils import (
@@ -49,6 +51,12 @@ from utils.carpool_status import (
     sync_carpool_from_status,
 )
 from utils.geo import haversine_meters, is_india_location
+from utils.ride_scope import (
+    LIVE_MODE,
+    PRESENTATION_DEMO_MODE,
+    apply_ride_scope,
+    validate_ride_mode,
+)
 from utils.ride_states import (
     LIVE_ROUTE_STATUSES,
     RIDE_ARRIVING,
@@ -59,19 +67,11 @@ from utils.ride_states import (
     RIDE_PENDING,
     RIDE_READY_FOR_PICKUP,
     RIDE_STATUSES,
-    ROUTE_SOLVED,
     ROUTE_COMPLETED,
+    ROUTE_SOLVED,
     VEHICLE_ACTIVE,
     VEHICLE_IDLE,
     is_terminal_ride,
-)
-from services.clustering.h3_partitioner import get_h3_index
-from config import APP_ENV
-from utils.ride_scope import (
-    LIVE_MODE,
-    PRESENTATION_DEMO_MODE,
-    apply_ride_scope,
-    validate_ride_mode,
 )
 
 
@@ -87,6 +87,7 @@ def _require_demo_allowed(current_user: User) -> None:
             detail="Presentation demo endpoints are disabled in production.",
         )
 
+
 router = APIRouter()
 
 
@@ -95,9 +96,9 @@ def _carpool_http(refused: CarpoolRefused) -> HTTPException:
     return HTTPException(status_code=refused.status_code, detail=refused.detail)
 
 
-
-
-@router.post("/request", response_model=RideRequestResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/request", response_model=RideRequestResponse, status_code=status.HTTP_201_CREATED
+)
 def create_ride_request(
     ride_in: RideRequestCreate,
     db: Session = Depends(get_db),
@@ -112,7 +113,7 @@ def create_ride_request(
         )
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Pickup and destination must be within the supported India service area",
         )
     h3_idx = get_h3_index(ride_in.pickup_lat, ride_in.pickup_lng, resolution=9)
@@ -151,7 +152,11 @@ def create_ride_request(
     return new_request
 
 
-@router.post("/batch", response_model=List[RideRequestResponse], status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/batch",
+    response_model=list[RideRequestResponse],
+    status_code=status.HTTP_201_CREATED,
+)
 def create_batch_ride_requests(
     batch_in: RideRequestBatchCreate,
     db: Session = Depends(get_db),
@@ -168,7 +173,7 @@ def create_batch_ride_requests(
             )
         ):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Pickup and destination must be within the supported India service area",
             )
         h3_idx = get_h3_index(item.pickup_lat, item.pickup_lng, resolution=9)
@@ -208,16 +213,22 @@ def create_batch_ride_requests(
     return created_requests
 
 
-@router.post("/demo-batch", response_model=List[RideRequestResponse], status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/demo-batch",
+    response_model=list[RideRequestResponse],
+    status_code=status.HTTP_201_CREATED,
+)
 def create_demo_clustered_riders(
-    zone: str = Query("indiranagar", description="Preset cluster zone: indiranagar | koramangala"),
-    demo_run_id: Optional[str] = Query(None, min_length=1, max_length=64),
-    pickup_lat: Optional[float] = Query(None, ge=-90, le=90),
-    pickup_lng: Optional[float] = Query(None, ge=-180, le=180),
-    dest_lat: Optional[float] = Query(None, ge=-90, le=90),
-    dest_lng: Optional[float] = Query(None, ge=-180, le=180),
-    pickup_label: Optional[str] = Query(None, max_length=255),
-    destination_label: Optional[str] = Query(None, max_length=255),
+    zone: str = Query(
+        "indiranagar", description="Preset cluster zone: indiranagar | koramangala"
+    ),
+    demo_run_id: str | None = Query(None, min_length=1, max_length=64),
+    pickup_lat: float | None = Query(None, ge=-90, le=90),
+    pickup_lng: float | None = Query(None, ge=-180, le=180),
+    dest_lat: float | None = Query(None, ge=-90, le=90),
+    dest_lng: float | None = Query(None, ge=-180, le=180),
+    pickup_label: str | None = Query(None, max_length=255),
+    destination_label: str | None = Query(None, max_length=255),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -229,17 +240,22 @@ def create_demo_clustered_riders(
         value is not None for value in custom_coordinates
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Custom demo routes require pickup_lat, pickup_lng, dest_lat, and dest_lng",
         )
 
-    if all(value is not None for value in custom_coordinates):
+    if (
+        pickup_lat is not None
+        and pickup_lng is not None
+        and dest_lat is not None
+        and dest_lng is not None
+    ):
         if not all(
             is_india_location(lat, lng)
             for lat, lng in ((pickup_lat, pickup_lng), (dest_lat, dest_lng))
         ):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Pickup and destination must be within the supported India service area",
             )
         pickup_name = pickup_label or "Selected pickup"
@@ -256,22 +272,65 @@ def create_demo_clustered_riders(
                 "dlng": dest_lng + dest_lng_offset,
                 "dlbl": f"{destination_name} (Dropoff {index + 1})",
             }
-            for index, ((lat_offset, lng_offset), (dest_lat_offset, dest_lng_offset)) in enumerate(
-                zip(pickup_offsets, destination_offsets)
-            )
+            for index, (
+                (lat_offset, lng_offset),
+                (dest_lat_offset, dest_lng_offset),
+            ) in enumerate(zip(pickup_offsets, destination_offsets, strict=False))
         ]
     elif zone.lower() == "koramangala":
         presets = [
-            {"plat": 12.93520, "plng": 77.62450, "plbl": "Koramangala 5th Block", "dlat": 12.9756, "dlng": 77.6066, "dlbl": "MG Road Metro"},
-            {"plat": 12.93522, "plng": 77.62452, "plbl": "Koramangala 5th Block (East)", "dlat": 12.9749, "dlng": 77.6080, "dlbl": "Church Street"},
-            {"plat": 12.93518, "plng": 77.62447, "plbl": "Koramangala 5th Block (West)", "dlat": 12.9734, "dlng": 77.6075, "dlbl": "Brigade Road"},
+            {
+                "plat": 12.93520,
+                "plng": 77.62450,
+                "plbl": "Koramangala 5th Block",
+                "dlat": 12.9756,
+                "dlng": 77.6066,
+                "dlbl": "MG Road Metro",
+            },
+            {
+                "plat": 12.93522,
+                "plng": 77.62452,
+                "plbl": "Koramangala 5th Block (East)",
+                "dlat": 12.9749,
+                "dlng": 77.6080,
+                "dlbl": "Church Street",
+            },
+            {
+                "plat": 12.93518,
+                "plng": 77.62447,
+                "plbl": "Koramangala 5th Block (West)",
+                "dlat": 12.9734,
+                "dlng": 77.6075,
+                "dlbl": "Brigade Road",
+            },
         ]
     else:
         # Indiranagar: same H3 cell
         presets = [
-            {"plat": 12.97190, "plng": 77.64124, "plbl": "Indiranagar 100 Feet Rd", "dlat": 12.9756, "dlng": 77.6066, "dlbl": "MG Road Metro"},
-            {"plat": 12.97192, "plng": 77.64126, "plbl": "Indiranagar 100 Feet Rd (East)", "dlat": 12.9749, "dlng": 77.6080, "dlbl": "Church Street"},
-            {"plat": 12.97194, "plng": 77.64120, "plbl": "Indiranagar 100 Feet Rd (North)", "dlat": 12.9734, "dlng": 77.6075, "dlbl": "Brigade Road"},
+            {
+                "plat": 12.97190,
+                "plng": 77.64124,
+                "plbl": "Indiranagar 100 Feet Rd",
+                "dlat": 12.9756,
+                "dlng": 77.6066,
+                "dlbl": "MG Road Metro",
+            },
+            {
+                "plat": 12.97192,
+                "plng": 77.64126,
+                "plbl": "Indiranagar 100 Feet Rd (East)",
+                "dlat": 12.9749,
+                "dlng": 77.6080,
+                "dlbl": "Church Street",
+            },
+            {
+                "plat": 12.97194,
+                "plng": 77.64120,
+                "plbl": "Indiranagar 100 Feet Rd (North)",
+                "dlat": 12.9734,
+                "dlng": 77.6075,
+                "dlbl": "Brigade Road",
+            },
         ]
 
     created = []
@@ -313,7 +372,11 @@ def create_demo_clustered_riders(
     return created
 
 
-@router.post("/demo-shared-batch", response_model=List[RideRequestResponse], status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/demo-shared-batch",
+    response_model=list[RideRequestResponse],
+    status_code=status.HTTP_201_CREATED,
+)
 def create_demo_shared_batch(
     batch_in: DemoSharedBatchCreate,
     db: Session = Depends(get_db),
@@ -332,7 +395,7 @@ def create_demo_shared_batch(
             )
         ):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="All shared-demo pickup and destination points must be within the supported India service area",
             )
         h3_idx = get_h3_index(item.pickup_lat, item.pickup_lng, resolution=9)
@@ -364,7 +427,11 @@ def create_demo_shared_batch(
             message=f"Shared-demo ride #{req.id} ({item.pickup_label or 'virtual-stop pickup'}) is pending route matching.",
             related_entity_type="ride_request",
             related_entity_id=req.id,
-            metadata={"status": req.status, "h3_index": h3_idx, "demo_run_id": batch_in.demo_run_id},
+            metadata={
+                "status": req.status,
+                "h3_index": h3_idx,
+                "demo_run_id": batch_in.demo_run_id,
+            },
         )
         created.append(req)
     db.commit()
@@ -373,14 +440,20 @@ def create_demo_shared_batch(
     return created
 
 
-def _purge_demo_run(db: Session, demo_run_id: str, demo_rides: List[RideRequest]) -> int:
+def _purge_demo_run(
+    db: Session, demo_run_id: str, demo_rides: list[RideRequest]
+) -> int:
     """Delete one presentation run: its rides, stops, plans and notifications."""
     ride_ids = [ride.id for ride in demo_rides]
     stop_ids = {ride.virtual_stop_id for ride in demo_rides if ride.virtual_stop_id}
-    route_plans = db.query(RoutePlan).filter(
-        RoutePlan.mode == PRESENTATION_DEMO_MODE,
-        RoutePlan.demo_run_id == demo_run_id,
-    ).all()
+    route_plans = (
+        db.query(RoutePlan)
+        .filter(
+            RoutePlan.mode == PRESENTATION_DEMO_MODE,
+            RoutePlan.demo_run_id == demo_run_id,
+        )
+        .all()
+    )
     route_plan_ids = [route.id for route in route_plans]
 
     for route_plan in route_plans:
@@ -390,9 +463,9 @@ def _purge_demo_run(db: Session, demo_run_id: str, demo_rides: List[RideRequest]
             vehicle.status = VEHICLE_IDLE
 
     if route_plan_ids:
-        db.query(TrackingEvent).filter(TrackingEvent.route_plan_id.in_(route_plan_ids)).delete(
-            synchronize_session=False
-        )
+        db.query(TrackingEvent).filter(
+            TrackingEvent.route_plan_id.in_(route_plan_ids)
+        ).delete(synchronize_session=False)
         db.query(RouteWaypointRecord).filter(
             RouteWaypointRecord.route_plan_id.in_(route_plan_ids)
         ).delete(synchronize_session=False)
@@ -422,9 +495,7 @@ def _purge_demo_run(db: Session, demo_run_id: str, demo_rides: List[RideRequest]
             VirtualStop.mode == PRESENTATION_DEMO_MODE,
             VirtualStop.demo_run_id == demo_run_id,
             VirtualStop.id.in_(stop_ids),
-        ).delete(
-            synchronize_session=False
-        )
+        ).delete(synchronize_session=False)
 
     db.query(ClusterRun).filter(
         ClusterRun.mode == PRESENTATION_DEMO_MODE,
@@ -442,17 +513,22 @@ def _reclaim_stale_demo_runs(db: Session, keep_demo_run_id: str, user_id: int) -
     cutoff = datetime.now(timezone.utc) - timedelta(hours=DEMO_RUN_TTL_HOURS)
     stale_run_ids = [
         row[0]
-        for row in db.query(RideRequest.demo_run_id).filter(
+        for row in db.query(RideRequest.demo_run_id)
+        .filter(
             RideRequest.mode == PRESENTATION_DEMO_MODE,
             RideRequest.user_id == user_id,
             RideRequest.demo_run_id.isnot(None),
             RideRequest.demo_run_id != keep_demo_run_id,
             RideRequest.request_time < cutoff,
-        ).distinct().all()
+        )
+        .distinct()
+        .all()
     ]
     reclaimed = 0
     for stale_run_id in stale_run_ids:
-        rides = apply_ride_scope(db.query(RideRequest), PRESENTATION_DEMO_MODE, stale_run_id).all()
+        rides = apply_ride_scope(
+            db.query(RideRequest), PRESENTATION_DEMO_MODE, stale_run_id
+        ).all()
         reclaimed += _purge_demo_run(db, stale_run_id, rides)
     return reclaimed
 
@@ -465,20 +541,28 @@ def reset_demo_run(
 ):
     """Remove one presentation run and release any vehicle it temporarily used."""
     _require_demo_allowed(current_user)
-    owned_demo_rides = db.query(RideRequest).filter(
-        RideRequest.mode == PRESENTATION_DEMO_MODE,
-        RideRequest.demo_run_id == demo_run_id,
-        RideRequest.user_id == current_user.id,
-    ).all()
+    owned_demo_rides = (
+        db.query(RideRequest)
+        .filter(
+            RideRequest.mode == PRESENTATION_DEMO_MODE,
+            RideRequest.demo_run_id == demo_run_id,
+            RideRequest.user_id == current_user.id,
+        )
+        .all()
+    )
     if current_user.role != "admin" and not owned_demo_rides:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only reset your own presentation demo runs",
         )
 
-    demo_rides = owned_demo_rides if current_user.role != "admin" else apply_ride_scope(
-        db.query(RideRequest), PRESENTATION_DEMO_MODE, demo_run_id
-    ).all()
+    demo_rides = (
+        owned_demo_rides
+        if current_user.role != "admin"
+        else apply_ride_scope(
+            db.query(RideRequest), PRESENTATION_DEMO_MODE, demo_run_id
+        ).all()
+    )
     if not demo_rides:
         return {"deleted_rides": 0, "demo_run_id": demo_run_id}
 
@@ -486,7 +570,7 @@ def reset_demo_run(
     return {"deleted_rides": deleted_rides, "demo_run_id": demo_run_id}
 
 
-@router.get("/my-rides", response_model=List[RideRequestResponse])
+@router.get("/my-rides", response_model=list[RideRequestResponse])
 def get_my_ride_requests(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -523,7 +607,7 @@ def get_ride_request_by_id(
     return ride
 
 
-@router.get("/{ride_id}/vehicle", response_model=Optional[VehicleSnapshot])
+@router.get("/{ride_id}/vehicle", response_model=VehicleSnapshot | None)
 def get_ride_vehicle(
     ride_id: int,
     db: Session = Depends(get_db),
@@ -549,7 +633,7 @@ def get_ride_vehicle(
     return VehicleSnapshot.model_validate(vehicle)
 
 
-@router.get("/{ride_id}/route", response_model=Optional[RideRouteResponse])
+@router.get("/{ride_id}/route", response_model=RideRouteResponse | None)
 def get_ride_route(
     ride_id: int,
     db: Session = Depends(get_db),
@@ -572,10 +656,14 @@ def get_ride_route(
     if not pickup_waypoint:
         return None
 
-    route_plan = db.query(RoutePlan).filter(
-        RoutePlan.id == pickup_waypoint.route_plan_id,
-        RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
-    ).first()
+    route_plan = (
+        db.query(RoutePlan)
+        .filter(
+            RoutePlan.id == pickup_waypoint.route_plan_id,
+            RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
+        )
+        .first()
+    )
     if not route_plan:
         return None
 
@@ -587,14 +675,15 @@ def get_ride_route(
         (
             waypoint
             for waypoint in stops
-            if waypoint.waypoint_type == "destination" and ride.id in (waypoint.passenger_ids or [])
+            if waypoint.waypoint_type == "destination"
+            and ride.id in (waypoint.passenger_ids or [])
         ),
         None,
     )
 
     # Leg k joins stops k and k+1, so only trust that mapping when the router returned every leg.
     legs_aligned = len(stored_legs) == max(0, len(stops) - 1)
-    legs: List[RideRouteLeg] = []
+    legs: list[RideRouteLeg] = []
     for position, leg in enumerate(stored_legs):
         legs.append(
             RideRouteLeg(
@@ -607,13 +696,11 @@ def get_ride_route(
             )
         )
 
-    my_leg_indices: List[int] = []
+    my_leg_indices: list[int] = []
     if legs_aligned and destination_waypoint is not None:
         first = min(pickup_waypoint.sequence, destination_waypoint.sequence)
         last = max(pickup_waypoint.sequence, destination_waypoint.sequence)
-        my_leg_indices = [
-            index for index in range(max(0, first), min(last, len(legs)))
-        ]
+        my_leg_indices = list(range(max(0, first), min(last, len(legs))))
 
     pickup_walk_meters = haversine_meters(
         ride.pickup_lat,
@@ -639,14 +726,17 @@ def get_ride_route(
                 is_mine=bool(ride.id in (waypoint.passenger_ids or [])),
                 walk_meters=(
                     float(pickup_walk_meters)
-                    if waypoint.id == pickup_waypoint.id and waypoint.waypoint_type == "pickup"
+                    if waypoint.id == pickup_waypoint.id
+                    and waypoint.waypoint_type == "pickup"
                     else None
                 ),
             )
             for waypoint in stops
         ],
         my_pickup_sequence=pickup_waypoint.sequence,
-        my_destination_sequence=destination_waypoint.sequence if destination_waypoint else None,
+        my_destination_sequence=destination_waypoint.sequence
+        if destination_waypoint
+        else None,
         my_pickup_walk_meters=float(pickup_walk_meters),
         my_pickup_stop_lat=float(pickup_waypoint.lat),
         my_pickup_stop_lng=float(pickup_waypoint.lng),
@@ -664,7 +754,7 @@ def _has_live_route(db: Session, ride: RideRequest) -> bool:
     return pickup_waypoint_serving_ride(db, ride) is not None
 
 
-def _vehicle_serving_ride(db: Session, ride: RideRequest) -> Optional[Vehicle]:
+def _vehicle_serving_ride(db: Session, ride: RideRequest) -> Vehicle | None:
     """The vehicle whose live route carries this ride, or None if unrouted."""
     if ride.assigned_vehicle_id:
         return db.query(Vehicle).filter(Vehicle.id == ride.assigned_vehicle_id).first()
@@ -683,7 +773,10 @@ def _finalize_carpool_route_if_complete(db: Session, ride: RideRequest) -> None:
     route_plans = (
         db.query(RoutePlan)
         .join(RouteWaypointRecord, RouteWaypointRecord.route_plan_id == RoutePlan.id)
-        .filter(RouteWaypointRecord.stop_id == ride.virtual_stop_id, RoutePlan.status.in_(LIVE_ROUTE_STATUSES))
+        .filter(
+            RouteWaypointRecord.stop_id == ride.virtual_stop_id,
+            RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
+        )
         .all()
     )
     for route_plan in route_plans:
@@ -693,19 +786,27 @@ def _finalize_carpool_route_if_complete(db: Session, ride: RideRequest) -> None:
             remaining = route_rides(db, route_plan)
             if remaining and all(item.status == RIDE_COMPLETED for item in remaining):
                 route_plan.status = ROUTE_COMPLETED
-                route_plan_meta.mark_run_completed(route_plan, datetime.now(timezone.utc).isoformat())
-                vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+                route_plan_meta.mark_run_completed(
+                    route_plan, datetime.now(timezone.utc).isoformat()
+                )
+                vehicle = (
+                    db.query(Vehicle)
+                    .filter(Vehicle.id == route_plan.vehicle_id)
+                    .first()
+                )
                 if vehicle and vehicle.assigned_route_id == route_plan.route_id:
                     vehicle.assigned_route_id = None
                     vehicle.status = VEHICLE_IDLE
 
 
-@router.get("/", response_model=List[RideRequestResponse])
+@router.get("/", response_model=list[RideRequestResponse])
 def list_ride_requests(
-    ride_status: Optional[str] = Query(None, alias="status", description="Filter by ride status"),
+    ride_status: str | None = Query(
+        None, alias="status", description="Filter by ride status"
+    ),
     mode: str = Query(LIVE_MODE, description="live | presentation_demo"),
-    demo_run_id: Optional[str] = Query(None, min_length=1, max_length=64),
-    h3_index: Optional[str] = Query(None, description="Filter by H3 spatial cell index"),
+    demo_run_id: str | None = Query(None, min_length=1, max_length=64),
+    h3_index: str | None = Query(None, description="Filter by H3 spatial cell index"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -716,7 +817,9 @@ def list_ride_requests(
         mode = validate_ride_mode(mode)
         query = apply_ride_scope(db.query(RideRequest), mode, demo_run_id)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
     if ride_status:
         if ride_status not in RIDE_STATUSES:
             raise HTTPException(
@@ -728,20 +831,33 @@ def list_ride_requests(
         query = query.filter(RideRequest.h3_index == h3_index)
 
     if current_user.role == "driver":
-        roster = db.query(RouteWaypointRecord.passenger_ids).join(
-            RoutePlan, RoutePlan.id == RouteWaypointRecord.route_plan_id,
-        ).join(Vehicle, Vehicle.id == RoutePlan.vehicle_id).filter(
-            Vehicle.driver_user_id == current_user.id,
-            Vehicle.assigned_route_id == RoutePlan.route_id,
-            RoutePlan.mode == mode,
-            RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
+        roster = (
+            db.query(RouteWaypointRecord.passenger_ids)
+            .join(
+                RoutePlan,
+                RoutePlan.id == RouteWaypointRecord.route_plan_id,
+            )
+            .join(Vehicle, Vehicle.id == RoutePlan.vehicle_id)
+            .filter(
+                Vehicle.driver_user_id == current_user.id,
+                Vehicle.assigned_route_id == RoutePlan.route_id,
+                RoutePlan.mode == mode,
+                RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
+            )
         )
         if mode == PRESENTATION_DEMO_MODE:
             roster = roster.filter(RoutePlan.demo_run_id == demo_run_id)
         assigned_ids = {ride_id for (ids,) in roster for ride_id in ids or []}
-        query = query.filter(RideRequest.is_shared.is_(False) | RideRequest.id.in_(assigned_ids))
+        query = query.filter(
+            RideRequest.is_shared.is_(False) | RideRequest.id.in_(assigned_ids)
+        )
 
-    rides = query.order_by(RideRequest.request_time.desc()).offset(offset).limit(limit).all()
+    rides = (
+        query.order_by(RideRequest.request_time.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
     return rides
 
 
@@ -753,7 +869,12 @@ def update_ride_request_status(
     current_user: User = Depends(get_current_user),
 ):
     """Update ride status."""
-    ride = db.query(RideRequest).filter(RideRequest.id == ride_id).with_for_update().first()
+    ride = (
+        db.query(RideRequest)
+        .filter(RideRequest.id == ride_id)
+        .with_for_update()
+        .first()
+    )
     if not ride:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -777,23 +898,44 @@ def update_ride_request_status(
                 detail="Only the driver assigned to this ride can update its status",
             )
         if not ride.is_shared and status_update.status == RIDE_ASSIGNED:
-            query = db.query(Vehicle).filter(Vehicle.driver_user_id == current_user.id, Vehicle.mode == ride.mode)
+            query = db.query(Vehicle).filter(
+                Vehicle.driver_user_id == current_user.id, Vehicle.mode == ride.mode
+            )
             if status_update.vehicle_id:
                 query = query.filter(Vehicle.id == status_update.vehicle_id)
             vehicle = query.with_for_update().first()
             if not vehicle or (serving_vehicle and vehicle.id != serving_vehicle.id):
-                raise HTTPException(status_code=409, detail="Select the vehicle assigned to this ride")
-            other = db.query(RideRequest.id).filter(
-                RideRequest.assigned_vehicle_id == vehicle.id,
-                RideRequest.id != ride.id,
-                RideRequest.status.in_([RIDE_ASSIGNED, RIDE_ARRIVING, RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS]),
-            ).first()
+                raise HTTPException(
+                    status_code=409, detail="Select the vehicle assigned to this ride"
+                )
+            other = (
+                db.query(RideRequest.id)
+                .filter(
+                    RideRequest.assigned_vehicle_id == vehicle.id,
+                    RideRequest.id != ride.id,
+                    RideRequest.status.in_(
+                        [
+                            RIDE_ASSIGNED,
+                            RIDE_ARRIVING,
+                            RIDE_READY_FOR_PICKUP,
+                            RIDE_IN_PROGRESS,
+                        ]
+                    ),
+                )
+                .first()
+            )
             if other:
-                raise HTTPException(status_code=409, detail="Vehicle is already serving another ride")
+                raise HTTPException(
+                    status_code=409, detail="Vehicle is already serving another ride"
+                )
             ride.assigned_vehicle_id = vehicle.id
             vehicle.status = VEHICLE_ACTIVE
 
-    if ride.user_id == current_user.id and current_user.role == "passenger" and status_update.status != RIDE_CANCELLED:
+    if (
+        ride.user_id == current_user.id
+        and current_user.role == "passenger"
+        and status_update.status != RIDE_CANCELLED
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Passengers may only cancel their own ride requests",
@@ -816,7 +958,10 @@ def update_ride_request_status(
         return ride
     # The ladder only advances: a terminal ride is never rewritten (utils/ride_states.py).
     old_rank = RIDE_STATUSES.index(old_status) if old_status in RIDE_STATUSES else -1
-    if is_terminal_ride(old_status) or RIDE_STATUSES.index(status_update.status) < old_rank:
+    if (
+        is_terminal_ride(old_status)
+        or RIDE_STATUSES.index(status_update.status) < old_rank
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot change ride status from {old_status} to {status_update.status}",
@@ -836,7 +981,10 @@ def update_ride_request_status(
                 detail=f"Cannot change ride status from {old_status} to {status_update.status}",
             )
     if ride.is_shared and status_update.status in {
-        RIDE_ARRIVING, RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS, RIDE_COMPLETED,
+        RIDE_ARRIVING,
+        RIDE_READY_FOR_PICKUP,
+        RIDE_IN_PROGRESS,
+        RIDE_COMPLETED,
     }:
         # Coarse status writes cannot establish readiness, boarding or drop-off.
         # Both admins and drivers must use the guarded per-rider lifecycle.
@@ -847,7 +995,8 @@ def update_ride_request_status(
     if (
         current_user.role == "driver"
         and ride.is_shared
-        and status_update.status in {RIDE_ASSIGNED, RIDE_ARRIVING, RIDE_IN_PROGRESS, RIDE_COMPLETED}
+        and status_update.status
+        in {RIDE_ASSIGNED, RIDE_ARRIVING, RIDE_IN_PROGRESS, RIDE_COMPLETED}
         and not _has_live_route(db, ride)
     ):
         raise HTTPException(
@@ -856,21 +1005,34 @@ def update_ride_request_status(
         )
     if (
         current_user.role == "driver"
-        and status_update.status in {RIDE_ARRIVING, RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS, RIDE_COMPLETED}
+        and status_update.status
+        in {RIDE_ARRIVING, RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS, RIDE_COMPLETED}
         and ride.virtual_stop_id
     ):
-        pickup_waypoint = db.query(RouteWaypointRecord).join(RoutePlan).filter(
-            RouteWaypointRecord.stop_id == ride.virtual_stop_id,
-            RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
-        ).first()
+        pickup_waypoint = (
+            db.query(RouteWaypointRecord)
+            .join(RoutePlan)
+            .filter(
+                RouteWaypointRecord.stop_id == ride.virtual_stop_id,
+                RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
+            )
+            .first()
+        )
         route_plan = (
-            db.query(RoutePlan).filter(RoutePlan.id == pickup_waypoint.route_plan_id).first()
-            if pickup_waypoint else None
+            db.query(RoutePlan)
+            .filter(RoutePlan.id == pickup_waypoint.route_plan_id)
+            .first()
+            if pickup_waypoint
+            else None
         )
         if route_plan and not route_plan_meta.is_driver_accepted(route_plan):
             # Arrived/Start trip is itself an explicit driver acceptance from the active-trip card, so the flow works without the navigation screen first.
-            route_plan_meta.mark_driver_accepted(route_plan, datetime.now(timezone.utc).isoformat())
-            vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+            route_plan_meta.mark_driver_accepted(
+                route_plan, datetime.now(timezone.utc).isoformat()
+            )
+            vehicle = (
+                db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+            )
             if vehicle:
                 vehicle.status = VEHICLE_ACTIVE
     if status_update.status == RIDE_CANCELLED:
@@ -880,20 +1042,30 @@ def update_ride_request_status(
     sync_carpool_from_status(ride)
     if status_update.status == RIDE_COMPLETED:
         _finalize_carpool_route_if_complete(db, ride)
-    if not ride.is_shared and status_update.status in {RIDE_COMPLETED, RIDE_CANCELLED} and ride.assigned_vehicle_id:
-        vehicle = db.query(Vehicle).filter(Vehicle.id == ride.assigned_vehicle_id).first()
+    if (
+        not ride.is_shared
+        and status_update.status in {RIDE_COMPLETED, RIDE_CANCELLED}
+        and ride.assigned_vehicle_id
+    ):
+        vehicle = (
+            db.query(Vehicle).filter(Vehicle.id == ride.assigned_vehicle_id).first()
+        )
         if vehicle and not vehicle.assigned_route_id:
             vehicle.status = VEHICLE_IDLE
-    if current_user.role in ("admin", "driver") and status_update.status in (
-        RIDE_ASSIGNED,
-        RIDE_ARRIVING,
-        RIDE_READY_FOR_PICKUP,
-        RIDE_IN_PROGRESS,
-        RIDE_COMPLETED,
+    if (
+        current_user.role in ("admin", "driver")
+        and status_update.status
+        in (
+            RIDE_ASSIGNED,
+            RIDE_ARRIVING,
+            RIDE_READY_FOR_PICKUP,
+            RIDE_IN_PROGRESS,
+            RIDE_COMPLETED,
+        )
+        and not _has_live_route(db, ride)
     ):
         # Manual drive: unlink pipeline so simulator skips it.
-        if not _has_live_route(db, ride):
-            detach_ride(db, ride)
+        detach_ride(db, ride)
     create_notification(
         db,
         user_id=ride.user_id,
@@ -918,7 +1090,9 @@ def confirm_passenger_pickup(
     """Passenger confirms they reached the assigned carpool pickup stop."""
     ride = db.query(RideRequest).filter(RideRequest.id == ride_id).first()
     if not ride or ride.user_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ride request not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Ride request not found"
+        )
     if not ride.is_shared:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

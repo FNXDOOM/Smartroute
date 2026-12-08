@@ -1,17 +1,17 @@
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from config import PROMETHEUS_BASE_URL
 from database import get_db
 from models.cluster_run import ClusterRun
+from models.ride_request import RideRequest
 from models.route_plan import RoutePlan
 from models.tracking_event import TrackingEvent
 from models.user import User
 from models.vehicle import Vehicle
-from models.ride_request import RideRequest
 from models.virtual_stop import VirtualStop
 from schemas.analytics import (
     AnalyticsDailyPoint,
@@ -20,13 +20,18 @@ from schemas.analytics import (
     MonitoringResponse,
 )
 from services import monitoring, route_plan_meta
-from config import PROMETHEUS_BASE_URL
 from utils.auth_utils import ensure_active_driver, get_current_user
 from utils.geo import haversine_meters
 from utils.ride_scope import LIVE_MODE
-from utils.ride_states import RIDE_CANCELLED, RIDE_CLUSTERED, RIDE_COMPLETED, VEHICLE_IDLE
+from utils.ride_states import (
+    RIDE_CANCELLED,
+    RIDE_CLUSTERED,
+    RIDE_COMPLETED,
+    VEHICLE_IDLE,
+)
 
 router = APIRouter()
+
 
 def _require_admin_or_driver(current_user: User) -> None:
     """Require the current user to be an administrator or active driver."""
@@ -37,6 +42,7 @@ def _require_admin_or_driver(current_user: User) -> None:
         )
     ensure_active_driver(current_user)
 
+
 @router.get("/overview", response_model=AnalyticsOverviewResponse)
 def get_analytics_overview(
     db: Session = Depends(get_db),
@@ -46,11 +52,31 @@ def get_analytics_overview(
     _require_admin_or_driver(current_user)
 
     # Aggregate counts; avoid loading tables
-    total_rides = db.query(func.count(RideRequest.id)).filter(RideRequest.mode == LIVE_MODE).scalar() or 0
-    total_vehicles = db.query(func.count(Vehicle.id)).filter(Vehicle.mode == LIVE_MODE).scalar() or 0
-    total_virtual_stops = db.query(func.count(VirtualStop.id)).filter(VirtualStop.mode == LIVE_MODE).scalar() or 0
-    total_cluster_runs = db.query(func.count(ClusterRun.id)).filter(ClusterRun.mode == LIVE_MODE).scalar() or 0
-    total_route_plans = db.query(func.count(RoutePlan.id)).filter(RoutePlan.mode == LIVE_MODE).scalar() or 0
+    total_rides = (
+        db.query(func.count(RideRequest.id))
+        .filter(RideRequest.mode == LIVE_MODE)
+        .scalar()
+        or 0
+    )
+    total_vehicles = (
+        db.query(func.count(Vehicle.id)).filter(Vehicle.mode == LIVE_MODE).scalar() or 0
+    )
+    total_virtual_stops = (
+        db.query(func.count(VirtualStop.id))
+        .filter(VirtualStop.mode == LIVE_MODE)
+        .scalar()
+        or 0
+    )
+    total_cluster_runs = (
+        db.query(func.count(ClusterRun.id))
+        .filter(ClusterRun.mode == LIVE_MODE)
+        .scalar()
+        or 0
+    )
+    total_route_plans = (
+        db.query(func.count(RoutePlan.id)).filter(RoutePlan.mode == LIVE_MODE).scalar()
+        or 0
+    )
     total_tracking_events = db.query(func.count(TrackingEvent.id)).scalar() or 0
 
     status_rows = (
@@ -75,10 +101,18 @@ def get_analytics_overview(
         else:
             active_vehicles += cnt
 
-    avg_passengers_row = db.query(func.avg(VirtualStop.passenger_count)).filter(VirtualStop.mode == LIVE_MODE).scalar()
+    avg_passengers_row = (
+        db.query(func.avg(VirtualStop.passenger_count))
+        .filter(VirtualStop.mode == LIVE_MODE)
+        .scalar()
+    )
     avg_passengers_per_virtual_stop = round(float(avg_passengers_row or 0.0), 2)
 
-    avg_route_dist_row = db.query(func.avg(RoutePlan.total_distance_meters)).filter(RoutePlan.mode == LIVE_MODE).scalar()
+    avg_route_dist_row = (
+        db.query(func.avg(RoutePlan.total_distance_meters))
+        .filter(RoutePlan.mode == LIVE_MODE)
+        .scalar()
+    )
     avg_route_distance_meters = round(float(avg_route_dist_row or 0.0), 2)
 
     # Avg trip distance (capped sample)
@@ -103,13 +137,9 @@ def get_analytics_overview(
         avg_trip_distance_meters = round(total_dist / len(ride_sample), 2)
 
     # Route utilisation
-    route_rows = (
-        db.query(RoutePlan)
-        .filter(RoutePlan.mode == LIVE_MODE)
-        .limit(500)
-    )
+    route_rows = db.query(RoutePlan).filter(RoutePlan.mode == LIVE_MODE).limit(500)
     total_passengers_assigned = 0
-    all_stop_ids: List[int] = []
+    all_stop_ids: list[int] = []
     for route in route_rows:
         all_stop_ids.extend(route_plan_meta.assigned_stop_ids(route))
 
@@ -122,7 +152,9 @@ def get_analytics_overview(
         stop_map = {sid: (pc or 0) for sid, pc in stop_passenger_rows}
         total_passengers_assigned = sum(stop_map.get(sid, 0) for sid in all_stop_ids)
 
-    total_vehicle_capacity_row = db.query(func.sum(Vehicle.capacity)).filter(Vehicle.mode == LIVE_MODE).scalar()
+    total_vehicle_capacity_row = (
+        db.query(func.sum(Vehicle.capacity)).filter(Vehicle.mode == LIVE_MODE).scalar()
+    )
     total_vehicle_capacity = int(total_vehicle_capacity_row or 0)
     route_utilization_percent = (
         round((total_passengers_assigned / total_vehicle_capacity) * 100.0, 2)
@@ -148,6 +180,7 @@ def get_analytics_overview(
         route_utilization_percent=route_utilization_percent,
     )
 
+
 @router.get("/daily", response_model=AnalyticsDailyResponse)
 def get_analytics_daily(
     days: int = 14,
@@ -165,7 +198,9 @@ def get_analytics_daily(
 
     end_date = datetime.now(timezone.utc).date()
     start_date = end_date - timedelta(days=days - 1)
-    start_dt = datetime(start_date.year, start_date.month, start_date.day, tzinfo=timezone.utc)
+    start_dt = datetime(
+        start_date.year, start_date.month, start_date.day, tzinfo=timezone.utc
+    )
 
     rides = (
         db.query(RideRequest)
@@ -178,7 +213,7 @@ def get_analytics_daily(
         .all()
     )
 
-    points_by_day: Dict[date, AnalyticsDailyPoint] = {}
+    points_by_day: dict[date, AnalyticsDailyPoint] = {}
     for offset in range(days):
         day_value = start_date + timedelta(days=offset)
         points_by_day[day_value] = AnalyticsDailyPoint(
@@ -229,9 +264,11 @@ def get_monitoring(
     """Traffic and latency from Prometheus plus job outcomes from job_runs."""
     _require_admin_or_driver(current_user)
 
-    return MonitoringResponse(
-        status="ok",
-        generated_at=datetime.now(timezone.utc),
-        prometheus=monitoring.query_prometheus(PROMETHEUS_BASE_URL),
-        jobs=monitoring.job_health(db),
+    return MonitoringResponse.model_validate(
+        {
+            "status": "ok",
+            "generated_at": datetime.now(timezone.utc),
+            "prometheus": monitoring.query_prometheus(PROMETHEUS_BASE_URL),
+            "jobs": monitoring.job_health(db),
+        }
     )

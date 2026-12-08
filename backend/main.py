@@ -8,21 +8,33 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from database import engine, run_startup_migrations, SessionLocal
-from routers import auth, rides, cluster, route, routing, geocode, maps, vehicle, predict, tracking, notifications
-from routers import analytics
-from routers import jobs
-from routers import payments
 from config import (
     ALLOWED_ORIGINS,
     APP_ENV,
-    ENABLE_TRACKING_BROADCAST,
     ENABLE_BACKGROUND_JOBS_IN_API,
+    ENABLE_TRACKING_BROADCAST,
     LOG_LEVEL,
 )
-from utils.rate_limit import RateLimitBodyGuardMiddleware
+from database import SessionLocal, engine, run_startup_migrations
+from routers import (
+    analytics,
+    auth,
+    cluster,
+    geocode,
+    jobs,
+    maps,
+    notifications,
+    payments,
+    predict,
+    rides,
+    route,
+    routing,
+    tracking,
+    vehicle,
+)
 from services import metrics
 from services.background_jobs import start_background_jobs, stop_background_jobs
+from utils.rate_limit import RateLimitBodyGuardMiddleware
 
 logging.basicConfig(
     level=LOG_LEVEL,
@@ -81,7 +93,9 @@ async def _maybe_add_dev_csp(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     if request.url.scheme == "https":
-        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
     if is_local_dev:
         response.headers["Content-Security-Policy"] = (
             # Allow Clerk assets (local dev only).
@@ -94,6 +108,7 @@ async def _maybe_add_dev_csp(request: Request, call_next):
         )
     return response
 
+
 app.include_router(auth.router, prefix="/auth", tags=["Auth"])
 app.include_router(rides.router, prefix="/rides", tags=["Rides"])
 app.include_router(cluster.router, prefix="/cluster", tags=["Cluster"])
@@ -104,7 +119,9 @@ app.include_router(maps.router, prefix="/maps/stadia", tags=["Maps"])
 app.include_router(vehicle.router, prefix="/vehicle", tags=["Vehicle"])
 app.include_router(predict.router, prefix="/predict", tags=["Predict"])
 app.include_router(tracking.router, prefix="/tracking", tags=["Tracking"])
-app.include_router(notifications.router, prefix="/notifications", tags=["Notifications"])
+app.include_router(
+    notifications.router, prefix="/notifications", tags=["Notifications"]
+)
 app.include_router(analytics.router, prefix="/analytics", tags=["Analytics"])
 app.include_router(jobs.router, prefix="/jobs", tags=["Jobs"])
 app.include_router(payments.router, prefix="/payments", tags=["Payments"])
@@ -156,7 +173,10 @@ def readiness():
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
     except SQLAlchemyError as exc:
-        logging.getLogger(__name__).warning("readiness check failed: %s", exc.__class__.__name__)
+        logging.getLogger(__name__).warning(
+            "readiness check failed: %s", exc.__class__.__name__
+        )
         from fastapi import HTTPException
+
         raise HTTPException(status_code=503, detail="database unavailable") from exc
     return {"status": "ok", "database": "ok"}

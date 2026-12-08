@@ -2,16 +2,16 @@ import functools
 import logging
 import math
 import os
-from typing import List, Dict, Any, Optional
+from typing import Any
 
 import networkx as nx
 
 from config import ROUTE_SOLVER_MAX_SECONDS, ROUTE_SOLVER_MIN_SECONDS
-from services.stops.road_snapper import build_road_graph
 from services.stadia_client import matrix as stadia_matrix
+from services.stops.road_snapper import build_road_graph
+from utils.carpool_policy import MAX_CARPOOL_DETOUR_METERS, MAX_CARPOOL_DETOUR_RATIO
 from utils.geo import haversine_meters as _haversine_meters
 from utils.ride_states import ROUTE_SOLVED
-from utils.carpool_policy import MAX_CARPOOL_DETOUR_METERS, MAX_CARPOOL_DETOUR_RATIO
 
 # GUIDED_LOCAL_SEARCH always spends the full time_limit, so CI lowers it via SHARED_RIDE_SOLVER_TIME_LIMIT_SECONDS instead of this default.
 DEFAULT_SHARED_RIDE_SOLVER_SECONDS = 15
@@ -25,7 +25,7 @@ def shared_ride_solver_time_limit() -> int:
         return DEFAULT_SHARED_RIDE_SOLVER_SECONDS
 
 
-def solver_time_limit_for_size(pairs: int, *, max_seconds: Optional[int] = None) -> int:
+def solver_time_limit_for_size(pairs: int, *, max_seconds: int | None = None) -> int:
     """Tiered budget: small pools return quickly, large pools keep the old ceiling."""
     ceiling = max(1, int(max_seconds or shared_ride_solver_time_limit()))
     floor = max(1, min(int(ROUTE_SOLVER_MIN_SECONDS), ceiling))
@@ -50,7 +50,7 @@ class _MatrixUnavailable(Exception):
     """A road matrix block could not be read (never cached)."""
 
 
-def build_distance_matrix(stops: List[Dict]) -> List[List[int]]:
+def build_distance_matrix(stops: list[dict]) -> list[list[int]]:
     """Build symmetric distance matrix in meters."""
     n = len(stops)
     matrix = [[0] * n for _ in range(n)]
@@ -58,14 +58,13 @@ def build_distance_matrix(stops: List[Dict]) -> List[List[int]]:
         for j in range(n):
             if i != j:
                 dist = _haversine_meters(
-                    stops[i]["lat"], stops[i]["lng"],
-                    stops[j]["lat"], stops[j]["lng"]
+                    stops[i]["lat"], stops[i]["lng"], stops[j]["lat"], stops[j]["lng"]
                 )
                 matrix[i][j] = int(dist)
     return matrix
 
 
-def build_road_distance_matrix(stops: List[Dict]) -> Optional[List[List[int]]]:
+def build_road_distance_matrix(stops: list[dict]) -> list[list[int]] | None:
     """Return directed road distances, or None; never invent unreachable arcs."""
     matrix = [[0] * len(stops) for _ in stops]
     if len(stops) < 2:
@@ -75,10 +74,13 @@ def build_road_distance_matrix(stops: List[Dict]) -> Optional[List[List[int]]]:
     centre_lng = sum(stop["lng"] for stop in stops) / len(stops)
     radius = max(
         3000,
-        int(max(
-            _haversine_meters(centre_lat, centre_lng, stop["lat"], stop["lng"])
-            for stop in stops
-        ) * 1.35),
+        int(
+            max(
+                _haversine_meters(centre_lat, centre_lng, stop["lat"], stop["lng"])
+                for stop in stops
+            )
+            * 1.35
+        ),
     )
     if len(stops) > OSM_MATRIX_NODE_CAP:
         return None
@@ -90,22 +92,28 @@ def build_road_distance_matrix(stops: List[Dict]) -> Optional[List[List[int]]]:
     try:
         import osmnx as ox
 
-        nodes = [ox.distance.nearest_nodes(graph, X=stop["lng"], Y=stop["lat"]) for stop in stops]
+        nodes = [
+            ox.distance.nearest_nodes(graph, X=stop["lng"], Y=stop["lat"])
+            for stop in stops
+        ]
         for i, origin_node in enumerate(nodes):
-            lengths = nx.single_source_dijkstra_path_length(graph, origin_node, weight="length")
+            lengths = nx.single_source_dijkstra_path_length(
+                graph, origin_node, weight="length"
+            )
             for j, destination_node in enumerate(nodes):
                 if destination_node not in lengths:
                     return None
                 distance = float(lengths[destination_node])
                 if not math.isfinite(distance) or distance < 0:
                     return None
-                matrix[i][j] = int(round(distance))
+                matrix[i][j] = round(distance)
     except Exception:
+        logging.getLogger(__name__).debug("OSM road matrix unavailable", exc_info=True)
         return None
     return matrix
 
 
-def _matrix_rows(data: Dict[str, Any]) -> list:
+def _matrix_rows(data: dict[str, Any]) -> list:
     """Parse Stadia matrix shapes."""
     return (
         data.get("sources_to_targets")
@@ -148,17 +156,23 @@ def _fetch_matrix_block(
                 distance = float(distance)
                 if not math.isfinite(distance) or distance < 0:
                     raise ValueError("distance must be finite and nonnegative")
-                parsed.append(int(round(distance * 1000)))
+                parsed.append(round(distance * 1000))
             except (TypeError, ValueError, OverflowError) as exc:
-                raise _MatrixUnavailable("matrix response held a non-numeric distance") from exc
+                raise _MatrixUnavailable(
+                    "matrix response held a non-numeric distance"
+                ) from exc
         result.append(tuple(parsed))
     return tuple(result)
 
 
-def _matrix_block(sources: List[Dict], targets: List[Dict]) -> Optional[List[List[int]]]:
+def _matrix_block(sources: list[dict], targets: list[dict]) -> list[list[int]] | None:
     """One source/target block, served from cache when the coordinates repeat."""
-    source_key = tuple((round(float(s["lat"]), 5), round(float(s["lng"]), 5)) for s in sources)
-    target_key = tuple((round(float(t["lat"]), 5), round(float(t["lng"]), 5)) for t in targets)
+    source_key = tuple(
+        (round(float(s["lat"]), 5), round(float(s["lng"]), 5)) for s in sources
+    )
+    target_key = tuple(
+        (round(float(t["lat"]), 5), round(float(t["lng"]), 5)) for t in targets
+    )
     try:
         block = _fetch_matrix_block(source_key, target_key)
     except _MatrixUnavailable:
@@ -167,9 +181,9 @@ def _matrix_block(sources: List[Dict], targets: List[Dict]) -> Optional[List[Lis
 
 
 def build_stadia_distance_matrix(
-    sources: List[Dict],
-    targets: Optional[List[Dict]] = None,
-) -> Optional[List[List[int]]]:
+    sources: list[dict],
+    targets: list[dict] | None = None,
+) -> list[list[int]] | None:
     """Fetch Stadia road matrix if configured, chunked past the endpoint's 25x25 cap."""
     targets = sources if targets is None else targets
     if not sources or not targets:
@@ -178,13 +192,15 @@ def build_stadia_distance_matrix(
     for source_offset in range(0, len(sources), MATRIX_CHUNK_SIZE):
         for target_offset in range(0, len(targets), MATRIX_CHUNK_SIZE):
             block = _matrix_block(
-                sources[source_offset:source_offset + MATRIX_CHUNK_SIZE],
-                targets[target_offset:target_offset + MATRIX_CHUNK_SIZE],
+                sources[source_offset : source_offset + MATRIX_CHUNK_SIZE],
+                targets[target_offset : target_offset + MATRIX_CHUNK_SIZE],
             )
             if block is None:
                 return build_standard_route_distance_matrix(sources, targets)
             for row_offset, row in enumerate(block):
-                result[source_offset + row_offset][target_offset:target_offset + len(row)] = row
+                result[source_offset + row_offset][
+                    target_offset : target_offset + len(row)
+                ] = row
     return result
 
 
@@ -201,18 +217,22 @@ def build_standard_route_distance_matrix(sources, targets):
     from services.carpool_matching import _road_distances
 
     try:
-        distances = _road_distances([{"lat": p["lat"], "lon": p["lng"]} for p in points])
+        distances = _road_distances(
+            [{"lat": p["lat"], "lon": p["lng"]} for p in points]
+        )
     except RuntimeError:
         return None
     offset = 0 if sources == targets else len(sources)
-    return [[int(round(distances[i][offset + j])) for j in range(len(targets))]
-            for i in range(len(sources))]
+    return [
+        [round(distances[i][offset + j]) for j in range(len(targets))]
+        for i in range(len(sources))
+    ]
 
 
 def build_road_distance_to_targets(
-    sources: List[Dict],
-    targets: List[Dict],
-) -> Optional[List[List[int]]]:
+    sources: list[dict],
+    targets: list[dict],
+) -> list[list[int]] | None:
     """Build OSM matrix for origins/targets."""
     if not sources or not targets:
         return None
@@ -222,10 +242,13 @@ def build_road_distance_to_targets(
     centre_lng = sum(point["lng"] for point in points) / len(points)
     radius = max(
         3000,
-        int(max(
-            _haversine_meters(centre_lat, centre_lng, point["lat"], point["lng"])
-            for point in points
-        ) * 1.35),
+        int(
+            max(
+                _haversine_meters(centre_lat, centre_lng, point["lat"], point["lng"])
+                for point in points
+            )
+            * 1.35
+        ),
     )
     graph = build_road_graph(centre_lat, centre_lng, dist=radius)
     if graph is None:
@@ -234,34 +257,47 @@ def build_road_distance_to_targets(
     try:
         import osmnx as ox
 
-        source_nodes = [ox.distance.nearest_nodes(graph, X=point["lng"], Y=point["lat"]) for point in sources]
-        target_nodes = [ox.distance.nearest_nodes(graph, X=point["lng"], Y=point["lat"]) for point in targets]
+        source_nodes = [
+            ox.distance.nearest_nodes(graph, X=point["lng"], Y=point["lat"])
+            for point in sources
+        ]
+        target_nodes = [
+            ox.distance.nearest_nodes(graph, X=point["lng"], Y=point["lat"])
+            for point in targets
+        ]
         result = []
         for source_node in source_nodes:
-            lengths = nx.single_source_dijkstra_path_length(graph, source_node, weight="length")
-            result.append([
-                int(round(lengths[target_node])) if target_node in lengths else 0
-                for target_node in target_nodes
-            ])
+            lengths = nx.single_source_dijkstra_path_length(
+                graph, source_node, weight="length"
+            )
+            result.append(
+                [
+                    round(lengths[target_node]) if target_node in lengths else 0
+                    for target_node in target_nodes
+                ]
+            )
         if any(distance <= 0 for row in result for distance in row):
             return None
         return result
     except Exception:
+        logging.getLogger(__name__).debug(
+            "OSM target distance matrix unavailable", exc_info=True
+        )
         return None
 
 
 def solve_vrp(
-    stops: List[Dict],
+    stops: list[dict],
     num_vehicles: int,
     vehicle_capacity: int = 6,
     depot_idx: int = 0,
-    vehicle_capacities: Optional[List[int]] = None,
-) -> Dict[str, Any]:
+    vehicle_capacities: list[int] | None = None,
+) -> dict[str, Any]:
     """Solve CVRP with OR-Tools."""
     try:
-        from ortools.constraint_solver import routing_enums_pb2, pywrapcp
-    except ImportError:
-        raise RuntimeError("OR-Tools not installed. Run: pip install ortools")
+        from ortools.constraint_solver import pywrapcp, routing_enums_pb2
+    except ImportError as exc:
+        raise RuntimeError("OR-Tools not installed. Run: pip install ortools") from exc
 
     if not stops:
         return {"routes": [], "total_distance_m": 0, "status": "no_stops"}
@@ -269,10 +305,13 @@ def solve_vrp(
     if num_vehicles <= 0:
         return {"routes": [], "total_distance_m": 0, "status": "no_vehicles"}
 
-    distance_matrix = build_stadia_distance_matrix(stops) or build_road_distance_matrix(stops)
+    distance_matrix = build_stadia_distance_matrix(stops) or build_road_distance_matrix(
+        stops
+    )
     if distance_matrix is None:
         logging.getLogger(__name__).warning(
-            "No road matrix from Stadia or OSM; dispatch skipped for %s stops", len(stops)
+            "No road matrix from Stadia or OSM; dispatch skipped for %s stops",
+            len(stops),
         )
         return {"routes": [], "total_distance_m": 0, "status": "routing_unavailable"}
     demands = [int(s.get("demand", 0)) for s in stops]
@@ -282,7 +321,9 @@ def solve_vrp(
 
     def distance_callback(from_index, to_index):
         """Return the routing distance between two indexed locations."""
-        return distance_matrix[manager.IndexToNode(from_index)][manager.IndexToNode(to_index)]
+        return distance_matrix[manager.IndexToNode(from_index)][
+            manager.IndexToNode(to_index)
+        ]
 
     transit_cb_idx = routing.RegisterTransitCallback(distance_callback)
     routing.SetArcCostEvaluatorOfAllVehicles(transit_cb_idx)
@@ -306,8 +347,12 @@ def solve_vrp(
     )
 
     params = pywrapcp.DefaultRoutingSearchParameters()
-    params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
-    params.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+    params.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+    )
+    params.local_search_metaheuristic = (
+        routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+    )
     params.time_limit.seconds = solver_time_limit_for_size(max(1, len(stops) - 1))
 
     solution = routing.SolveWithParameters(params)
@@ -345,48 +390,55 @@ def solve_vrp(
 
 
 def solve_shared_ride_pdp(
-    nodes: List[Dict],
+    nodes: list[dict],
     num_vehicles: int,
     vehicle_capacity: int = 4,
-    vehicle_capacities: Optional[List[int]] = None,
+    vehicle_capacities: list[int] | None = None,
     depot_idx: int = 0,
-    time_limit_seconds: Optional[int] = None,
+    time_limit_seconds: int | None = None,
     min_passengers_per_vehicle: int = 1,
-    max_passengers_per_vehicle: Optional[int] = None,
+    max_passengers_per_vehicle: int | None = None,
     allow_unserved: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Pooled PDP over depot + pickup + destination nodes; each destination carries pair_index at its boarding pickup and returns its demand."""
     try:
-        from ortools.constraint_solver import routing_enums_pb2, pywrapcp
-    except ImportError:
-        raise RuntimeError("OR-Tools not installed. Run: pip install ortools")
+        from ortools.constraint_solver import pywrapcp, routing_enums_pb2
+    except ImportError as exc:
+        raise RuntimeError("OR-Tools not installed. Run: pip install ortools") from exc
 
     if not nodes:
         return {"routes": [], "total_distance_m": 0, "status": "no_stops"}
     if num_vehicles <= 0:
         return {"routes": [], "total_distance_m": 0, "status": "no_vehicles"}
 
-    pickups = [index for index, node in enumerate(nodes) if node.get("kind") == "pickup"]
-    destinations = [index for index, node in enumerate(nodes) if node.get("kind") == "destination"]
+    pickups = [
+        index for index, node in enumerate(nodes) if node.get("kind") == "pickup"
+    ]
+    destinations = [
+        index for index, node in enumerate(nodes) if node.get("kind") == "destination"
+    ]
     if not pickups or not destinations:
         return {"routes": [], "total_distance_m": 0, "status": "no_stops"}
 
     # Each vehicle ends on a zero-demand depot copy, so the final arc is a free hop rather than a return trip.
     end_node = len(nodes)
     matrix_nodes = [dict(node) for node in nodes]
-    matrix_nodes.append({
-        "lat": nodes[depot_idx]["lat"],
-        "lng": nodes[depot_idx]["lng"],
-        "kind": "depot_end",
-        "demand": 0,
-    })
+    matrix_nodes.append(
+        {
+            "lat": nodes[depot_idx]["lat"],
+            "lng": nodes[depot_idx]["lng"],
+            "kind": "depot_end",
+            "demand": 0,
+        }
+    )
 
     distance_matrix = build_stadia_distance_matrix(matrix_nodes)
     if distance_matrix is None:
         distance_matrix = build_road_distance_matrix(matrix_nodes)
     if distance_matrix is None:
         logging.getLogger(__name__).warning(
-            "No road matrix from Stadia or OSM; dispatch skipped for %s stops", len(matrix_nodes)
+            "No road matrix from Stadia or OSM; dispatch skipped for %s stops",
+            len(matrix_nodes),
         )
         return {"routes": [], "total_distance_m": 0, "status": "routing_unavailable"}
 
@@ -405,7 +457,9 @@ def solve_shared_ride_pdp(
 
     def distance_callback(from_index, to_index):
         """Return the routing distance between two indexed locations."""
-        return distance_matrix[manager.IndexToNode(from_index)][manager.IndexToNode(to_index)]
+        return distance_matrix[manager.IndexToNode(from_index)][
+            manager.IndexToNode(to_index)
+        ]
 
     transit_cb_idx = routing.RegisterTransitCallback(distance_callback)
     routing.SetArcCostEvaluatorOfAllVehicles(transit_cb_idx)
@@ -439,17 +493,17 @@ def solve_shared_ride_pdp(
         True,
         "Load",
     )
-    # Some OR-Tools builds return a success flag from AddDimension, so look the dimension up by name.
-    load_dimension = routing.GetDimensionOrDie("Load")
-
     if max_passengers_per_vehicle is not None:
         # Occupancy alone allows a fourth/fifth rider after an earlier drop-off.
         # A separate monotonic count enforces the total carpool-run policy.
         def passenger_count_callback(from_index):
             node = matrix_nodes[manager.IndexToNode(from_index)]
             return int(node.get("demand") or 0) if node.get("kind") == "pickup" else 0
+
         count_cb = routing.RegisterUnaryTransitCallback(passenger_count_callback)
-        routing.AddDimension(count_cb, 0, max_passengers_per_vehicle, True, "Passengers")
+        routing.AddDimension(
+            count_cb, 0, max_passengers_per_vehicle, True, "Passengers"
+        )
         count_dimension = routing.GetDimensionOrDie("Passengers")
         for vehicle_idx in range(num_vehicles):
             start, end = routing.Start(vehicle_idx), routing.End(vehicle_idx)
@@ -481,25 +535,37 @@ def solve_shared_ride_pdp(
             routing.VehicleVar(pickup_var) == routing.VehicleVar(destination_var)
         )
         if allow_unserved:
-            routing.solver().Add(routing.ActiveVar(pickup_var) == routing.ActiveVar(destination_var))
+            routing.solver().Add(
+                routing.ActiveVar(pickup_var) == routing.ActiveVar(destination_var)
+            )
         routing.solver().Add(
-            distance_dimension.CumulVar(pickup_var) <= distance_dimension.CumulVar(destination_var)
+            distance_dimension.CumulVar(pickup_var)
+            <= distance_dimension.CumulVar(destination_var)
         )
         direct_distance = distance_matrix[int(pair_index)][index]
-        max_rider_distance = math.floor(min(
-            direct_distance + MAX_CARPOOL_DETOUR_METERS,
-            max(1, direct_distance) * MAX_CARPOOL_DETOUR_RATIO,
-        ))
+        max_rider_distance = math.floor(
+            min(
+                direct_distance + MAX_CARPOOL_DETOUR_METERS,
+                max(1, direct_distance) * MAX_CARPOOL_DETOUR_RATIO,
+            )
+        )
         routing.solver().Add(
             distance_dimension.CumulVar(destination_var)
-            - distance_dimension.CumulVar(pickup_var) <= max_rider_distance
+            - distance_dimension.CumulVar(pickup_var)
+            <= max_rider_distance
         )
 
     params = pywrapcp.DefaultRoutingSearchParameters()
-    params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
-    params.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+    params.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+    )
+    params.local_search_metaheuristic = (
+        routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+    )
     params.time_limit.seconds = (
-        solver_time_limit_for_size(len(pickups)) if time_limit_seconds is None else max(1, time_limit_seconds)
+        solver_time_limit_for_size(len(pickups))
+        if time_limit_seconds is None
+        else max(1, time_limit_seconds)
     )
 
     solution = routing.SolveWithParameters(params)
@@ -520,11 +586,13 @@ def solve_shared_ride_pdp(
             index = solution.Value(routing.NextVar(index))
             route_distance += routing.GetArcCostForVehicle(previous, index, vehicle_idx)
         if len(stop_indices) > 1:
-            routes.append({
-                "vehicle_idx": vehicle_idx,
-                "stop_indices": stop_indices,
-                "distance_m": route_distance,
-            })
+            routes.append(
+                {
+                    "vehicle_idx": vehicle_idx,
+                    "stop_indices": stop_indices,
+                    "distance_m": route_distance,
+                }
+            )
         total_distance += route_distance
 
     if not routes:

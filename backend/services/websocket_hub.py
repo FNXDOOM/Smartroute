@@ -1,11 +1,16 @@
 """Shared WebSocket plumbing: tolerant subprotocol acceptance and the dead-connection sweep, used by both the notification and tracking hubs."""
 
-from typing import Awaitable, Callable, Iterable, List, Optional, Set
+import logging
+from collections.abc import Awaitable, Callable, Iterable
+from typing import TypeVar
 
 from fastapi import WebSocket
 
+logger = logging.getLogger(__name__)
+Connection = TypeVar("Connection")
 
-def offered_subprotocols(websocket: WebSocket) -> Set[str]:
+
+def offered_subprotocols(websocket: WebSocket) -> set[str]:
     """The subprotocols the client offered, normalised to lower case."""
     return {
         part.strip().lower()
@@ -14,7 +19,9 @@ def offered_subprotocols(websocket: WebSocket) -> Set[str]:
     }
 
 
-async def accept_connection(websocket: WebSocket, subprotocol: Optional[str] = None) -> None:
+async def accept_connection(
+    websocket: WebSocket, subprotocol: str | None = None
+) -> None:
     """Echo subprotocol only when the client offered it; Starlette rejects otherwise, which broke Flutter clients."""
     if subprotocol and subprotocol.lower() in offered_subprotocols(websocket):
         await websocket.accept(subprotocol=subprotocol)
@@ -22,12 +29,15 @@ async def accept_connection(websocket: WebSocket, subprotocol: Optional[str] = N
         await websocket.accept()
 
 
-async def fan_out(entries: Iterable, send: Callable[[object], Awaitable[None]]) -> List:
+async def fan_out(
+    entries: Iterable[Connection], send: Callable[[Connection], Awaitable[None]]
+) -> list[Connection]:
     """Return entries whose send raised, so the caller drops dead connections without aborting the broadcast."""
-    failed: List = []
+    failed: list[Connection] = []
     for entry in entries:
         try:
             await send(entry)
         except Exception:
+            logger.debug("WebSocket delivery failed", exc_info=True)
             failed.append(entry)
     return failed

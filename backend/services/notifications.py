@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Dict, Iterable, List, Optional
+from collections.abc import Iterable
+from typing import Any
 
 from fastapi import WebSocket
 from sqlalchemy.orm import Session
@@ -15,9 +16,11 @@ class NotificationConnectionManager:
     """Per-user WebSocket connections."""
 
     def __init__(self):
-        self.connections_by_user: Dict[int, List[WebSocket]] = {}
+        self.connections_by_user: dict[int, list[WebSocket]] = {}
 
-    async def connect(self, websocket: WebSocket, user_id: int, subprotocol: str | None = None):
+    async def connect(
+        self, websocket: WebSocket, user_id: int, subprotocol: str | None = None
+    ):
         """Register a WebSocket connection."""
         await accept_connection(websocket, subprotocol)
         self.connections_by_user.setdefault(user_id, []).append(websocket)
@@ -57,7 +60,9 @@ def serialize_notification(notification: Notification) -> dict:
         "notification_metadata": notification.notification_metadata,
         "is_read": notification.is_read,
         "read_at": notification.read_at.isoformat() if notification.read_at else None,
-        "created_at": notification.created_at.isoformat() if notification.created_at else None,
+        "created_at": notification.created_at.isoformat()
+        if notification.created_at
+        else None,
     }
 
 
@@ -66,11 +71,11 @@ def create_notification(
     *,
     user_id: int,
     notification_type: str,
-        title: str,
-        message: str,
-        related_entity_type: Optional[str] = None,
-        related_entity_id: Optional[int] = None,
-        metadata: Optional[dict[str, Any]] = None,
+    title: str,
+    message: str,
+    related_entity_type: str | None = None,
+    related_entity_id: int | None = None,
+    metadata: dict[str, Any] | None = None,
     broadcast: bool = True,
 ) -> Notification:
     """Create a notification and deliver it to connected clients."""
@@ -113,14 +118,14 @@ def create_notifications_for_users(
     notification_type: str,
     title: str,
     message: str,
-    related_entity_type: Optional[str] = None,
-    related_entity_id: Optional[int] = None,
-    metadata: Optional[dict[str, Any]] = None,
+    related_entity_type: str | None = None,
+    related_entity_id: int | None = None,
+    metadata: dict[str, Any] | None = None,
     broadcast: bool = True,
-) -> List[Notification]:
+) -> list[Notification]:
     """Create and deliver the same notification to multiple users."""
-    notifications: List[Notification] = []
-    for user_id in sorted(set(int(user_id) for user_id in user_ids)):
+    notifications: list[Notification] = []
+    for user_id in sorted({int(user_id) for user_id in user_ids}):
         notifications.append(
             create_notification(
                 db,

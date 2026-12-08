@@ -3,16 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
 from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
 
-from database import SessionLocal
 from config import AUTO_DISPATCH_INTERVAL_SECONDS
+from database import SessionLocal
 from models.cluster_run import ClusterRun
 from models.demand_snapshot import DemandSnapshot
 from models.job_run import JobRun
@@ -23,19 +22,6 @@ from models.user import User
 from models.vehicle import Vehicle
 from models.vehicle_rebalance_suggestion import VehicleRebalanceSuggestion
 from models.virtual_stop import VirtualStop
-from services.clustering.h3_partitioner import (
-    get_h3_center,
-    get_h3_index,
-    neighbouring_h3_cells,
-    partition_requests,
-)
-from services.clustering.hdbscan_clusterer import cluster_passengers, get_cluster_groups
-from services.prediction.demand_model import count_requests_by_h3, predict_zone_demands
-from services.stops.road_snapper import build_road_graph, snap_to_road
-from services.stops.virtual_stop_generator import generate_virtual_stops
-from services.routing.shared_route_builder import build_dispatch_routes, persist_shared_route
-from services.routing.vrp_solver import shared_ride_solver_time_limit
-from services.notifications import create_notification, create_notifications_for_users
 from services import job_runs, route_plan_meta
 from services.carpool_lifecycle import reconcile_reoptimization_run
 from services.carpool_matching import (
@@ -43,18 +29,41 @@ from services.carpool_matching import (
     MIN_CARPOOL_PASSENGERS,
     attach_to_existing_run,
     find_cross_cell_corridor_groups,
-    split_compatible_shared_group,
     road_matching_batch,
     road_matching_diagnostics,
+    split_compatible_shared_group,
 )
+from services.clustering.h3_partitioner import (
+    get_h3_center,
+    get_h3_index,
+    neighbouring_h3_cells,
+    partition_requests,
+)
+from services.clustering.hdbscan_clusterer import cluster_passengers, get_cluster_groups
+from services.notifications import create_notification, create_notifications_for_users
+from services.prediction.demand_model import count_requests_by_h3, predict_zone_demands
+from services.routing.shared_route_builder import (
+    build_dispatch_routes,
+    persist_shared_route,
+)
+from services.routing.vrp_solver import shared_ride_solver_time_limit
+from services.stops.road_snapper import build_road_graph, snap_to_road
+from services.stops.virtual_stop_generator import generate_virtual_stops
 from utils.carpool_status import (
     CARPOOL_CLUSTERED,
     CARPOOL_SEARCHING,
     set_carpool_stage,
 )
 from utils.geo import haversine_meters as _haversine_meters
-from utils.ride_scope import LIVE_MODE, PRESENTATION_DEMO_MODE, apply_ride_scope, validate_ride_mode
+from utils.ride_scope import (
+    LIVE_MODE,
+    PRESENTATION_DEMO_MODE,
+    apply_ride_scope,
+    validate_ride_mode,
+)
 from utils.ride_states import (
+    DISPATCHABLE_VEHICLE_STATUSES,
+    LIVE_ROUTE_STATUSES,
     RIDE_ARRIVING,
     RIDE_ASSIGNED,
     RIDE_CLUSTERED,
@@ -62,12 +71,10 @@ from utils.ride_states import (
     RIDE_IN_PROGRESS,
     RIDE_PENDING,
     RIDE_SERVING_STATUSES,
-    LIVE_ROUTE_STATUSES,
     ROUTE_CANCELLED,
-    ROUTE_SOLVED,
     ROUTE_NEEDS_REOPTIMIZATION,
+    ROUTE_SOLVED,
     VEHICLE_IDLE,
-    DISPATCHABLE_VEHICLE_STATUSES,
     is_terminal_ride,
 )
 
@@ -80,52 +87,63 @@ SIMULATE_DISPATCH_INTERVAL_SECONDS = 5
 DRIVER_PRESENCE_TIMEOUT_SECONDS = 90
 OPTIMIZE_JOB_POLL_SECONDS = 2
 
+
 @dataclass
 class SchedulerState:
     running: bool = False
-    last_cluster_run_at: Optional[datetime] = None
-    last_demand_run_at: Optional[datetime] = None
-    last_rebalance_run_at: Optional[datetime] = None
-    last_dispatch_run_at: Optional[datetime] = None
-    active_tasks: List[str] = None
+    last_cluster_run_at: datetime | None = None
+    last_demand_run_at: datetime | None = None
+    last_rebalance_run_at: datetime | None = None
+    last_dispatch_run_at: datetime | None = None
+    active_tasks: list[str] = field(default_factory=list)
 
 
-STATE = SchedulerState(active_tasks=[])
-_TASKS: List[asyncio.Task] = []
-
-
+STATE = SchedulerState()
+_TASKS: list[asyncio.Task] = []
 
 
 def _create_clustered_stop(
     db: Session,
-    members: List[RideRequest],
+    members: list[RideRequest],
     *,
     h3_index: str,
     cluster_id: int,
     resolution: int,
     mode: str,
-    demo_run_id: Optional[str],
+    demo_run_id: str | None,
     exact_pickup: bool = False,
-) -> Dict:
+) -> dict:
     """One virtual stop for a group of rides, marked clustered; shared by HDBSCAN groups and private singletons so they can't drift."""
     centroid_lat = sum(req.pickup_lat for req in members) / len(members)
     centroid_lng = sum(req.pickup_lng for req in members) / len(members)
     if exact_pickup or all(not request.is_shared for request in members):
         if len(members) != 1:
             raise ValueError("Private rides must have an exclusive pickup")
-        snapped_lat, snapped_lng, snapped_node_id = members[0].pickup_lat, members[0].pickup_lng, "requested-pickup"
+        snapped_lat, snapped_lng, snapped_node_id = (
+            members[0].pickup_lat,
+            members[0].pickup_lng,
+            "requested-pickup",
+        )
     else:
         candidate_stops = generate_virtual_stops(members, n_stops=1)
         stop_lat, stop_lng = candidate_stops[0]
         road_graph = build_road_graph(centroid_lat, centroid_lng, dist=2500)
-        snapped_lat, snapped_lng, snapped_node_id = snap_to_road(road_graph, stop_lat, stop_lng)
+        snapped_lat, snapped_lng, snapped_node_id = snap_to_road(
+            road_graph, stop_lat, stop_lng
+        )
     max_walk_meters = max(
-        _haversine_meters(request.pickup_lat, request.pickup_lng, snapped_lat, snapped_lng)
+        _haversine_meters(
+            request.pickup_lat, request.pickup_lng, snapped_lat, snapped_lng
+        )
         for request in members
     )
     if max_walk_meters > MAX_PICKUP_WALK_METERS:
         # Never snap a rider further than they agreed to walk; fall back to the exact requested pickup.
-        snapped_lat, snapped_lng, snapped_node_id = members[0].pickup_lat, members[0].pickup_lng, "requested-pickup"
+        snapped_lat, snapped_lng, snapped_node_id = (
+            members[0].pickup_lat,
+            members[0].pickup_lng,
+            "requested-pickup",
+        )
 
     virtual_stop = VirtualStop(
         cluster_id=cluster_id,
@@ -140,7 +158,7 @@ def _create_clustered_stop(
     db.add(virtual_stop)
     db.flush()
 
-    ride_ids: List[int] = []
+    ride_ids: list[int] = []
     for request in members:
         request.cluster_id = cluster_id
         request.virtual_stop_id = virtual_stop.id
@@ -164,15 +182,15 @@ def _create_clustered_stop(
 
 def _create_per_rider_stops(
     db: Session,
-    members: List[RideRequest],
+    members: list[RideRequest],
     *,
     cluster_id: int,
     resolution: int,
     mode: str,
-    demo_run_id: Optional[str],
-) -> List[Dict]:
+    demo_run_id: str | None,
+) -> list[dict]:
     """One stop per rider under a shared cluster id: each walks to its own curb and PDP orders them onto one route."""
-    payloads: List[Dict] = []
+    payloads: list[dict] = []
     for member in members:
         member_cell = member.h3_index or get_h3_index(
             member.pickup_lat, member.pickup_lng, resolution=resolution
@@ -192,24 +210,27 @@ def _create_per_rider_stops(
     return payloads
 
 
-def pending_rides_query(db: Session, mode: str, demo_run_id: Optional[str]):
+def pending_rides_query(db: Session, mode: str, demo_run_id: str | None):
     """Pending rides scoped by mode, used by the clustering job and EXPLAIN script."""
-    return apply_ride_scope(db.query(RideRequest), mode, demo_run_id).filter(
-        RideRequest.status == RIDE_PENDING
-    ).order_by(RideRequest.request_time.asc())
+    return (
+        apply_ride_scope(db.query(RideRequest), mode, demo_run_id)
+        .filter(RideRequest.status == RIDE_PENDING)
+        .order_by(RideRequest.request_time.asc())
+    )
 
 
-def unassigned_clustered_rides_query(db: Session, mode: str, demo_run_id: Optional[str]):
+def unassigned_clustered_rides_query(db: Session, mode: str, demo_run_id: str | None):
     """Never redispatch a rider still reserved by a live/reoptimization run."""
-    reserved_stops = select(RouteWaypointRecord.stop_id).join(
-        RoutePlan, RoutePlan.id == RouteWaypointRecord.route_plan_id
-    ).join(
-        Vehicle, Vehicle.id == RoutePlan.vehicle_id
-    ).where(
-        RoutePlan.mode == mode,
-        RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
-        RouteWaypointRecord.stop_id.isnot(None),
-        Vehicle.assigned_route_id == RoutePlan.route_id,
+    reserved_stops = (
+        select(RouteWaypointRecord.stop_id)
+        .join(RoutePlan, RoutePlan.id == RouteWaypointRecord.route_plan_id)
+        .join(Vehicle, Vehicle.id == RoutePlan.vehicle_id)
+        .where(
+            RoutePlan.mode == mode,
+            RoutePlan.status.in_(LIVE_ROUTE_STATUSES),
+            RouteWaypointRecord.stop_id.isnot(None),
+            Vehicle.assigned_route_id == RoutePlan.route_id,
+        )
     )
     if mode == PRESENTATION_DEMO_MODE:
         reserved_stops = reserved_stops.where(RoutePlan.demo_run_id == demo_run_id)
@@ -228,14 +249,18 @@ def available_vehicles_query(query):
     )
 
 
-def _requeue_singleton_carpools(db: Session, mode: str, demo_run_id: Optional[str]) -> int:
+def _requeue_singleton_carpools(db: Session, mode: str, demo_run_id: str | None) -> int:
     """A pool that lost its partner must reenter matching, not wait for a car alone."""
     groups = {}
     candidates = unassigned_clustered_rides_query(db, mode, demo_run_id).filter(
         RideRequest.is_shared.is_(True),
     )
     for ride in candidates:
-        key = ("pool", ride.cluster_id) if ride.cluster_id is not None else ("stop", ride.virtual_stop_id)
+        key = (
+            ("pool", ride.cluster_id)
+            if ride.cluster_id is not None
+            else ("stop", ride.virtual_stop_id)
+        )
         groups.setdefault(key, []).append(ride)
     count = 0
     for group in groups.values():
@@ -259,20 +284,24 @@ def run_cluster_job(
     db: Session,
     resolution: int = 9,
     min_cluster_size: int = 2,
-    triggered_by_user_id: Optional[int] = None,
+    triggered_by_user_id: int | None = None,
     is_scheduled: bool = True,
     mode: str = LIVE_MODE,
-    demo_run_id: Optional[str] = None,
-) -> Dict:
+    demo_run_id: str | None = None,
+) -> dict:
     """Execute clustering and record the background-job outcome."""
     started = time.monotonic()
     try:
         mode = validate_ride_mode(mode)
-        ride_query = apply_ride_scope(db.query(RideRequest), mode, demo_run_id)
+        # Validate the demo scope before opening a job run.
+        apply_ride_scope(db.query(RideRequest), mode, demo_run_id)
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
     with job_runs.running(
-        db, "cluster_pending_rides", triggered_by_user_id=triggered_by_user_id, is_scheduled=is_scheduled
+        db,
+        "cluster_pending_rides",
+        triggered_by_user_id=triggered_by_user_id,
+        is_scheduled=is_scheduled,
     ) as job_run:
         requeued = _requeue_singleton_carpools(db, mode, demo_run_id)
         requests = pending_rides_query(db, mode, demo_run_id).all()
@@ -330,16 +359,23 @@ def run_cluster_job(
 
         for request in requests:
             if not request.h3_index:
-                request.h3_index = get_h3_index(request.pickup_lat, request.pickup_lng, resolution=resolution)
+                request.h3_index = get_h3_index(
+                    request.pickup_lat, request.pickup_lng, resolution=resolution
+                )
 
         # Private rides never pool: pull them from HDBSCAN and give each a singleton stop so dispatch still assigns it a vehicle.
         shared_requests = [request for request in requests if request.is_shared]
         private_requests = [request for request in requests if not request.is_shared]
 
         buckets = partition_requests(shared_requests, resolution=resolution)
-        next_cluster_id = (db.query(VirtualStop.cluster_id).order_by(VirtualStop.cluster_id.desc()).first() or (0,))[0]
+        next_cluster_id = (
+            db.query(VirtualStop.cluster_id)
+            .order_by(VirtualStop.cluster_id.desc())
+            .first()
+            or (0,)
+        )[0]
         next_cluster_id += 1
-        cluster_groups_payload: List[Dict] = []
+        cluster_groups_payload: list[dict] = []
         noise_count = 0
         clusters_formed = 0
         clustered_shared_ids: set[int] = set()
@@ -357,11 +393,13 @@ def run_cluster_job(
             if not bucket_requests:
                 continue
 
-            labels = cluster_passengers(bucket_requests, min_cluster_size=min_cluster_size)
+            labels = cluster_passengers(
+                bucket_requests, min_cluster_size=min_cluster_size
+            )
             noise_count += int((labels == -1).sum())
             grouped_requests = get_cluster_groups(bucket_requests, labels)
 
-            for _, members in grouped_requests.items():
+            for members in grouped_requests.values():
                 for compatible_members in split_compatible_shared_group(members):
                     # A carpool needs two compatible riders; keep singletons pending for a later pass.
                     if len(compatible_members) < MIN_CARPOOL_PASSENGERS:
@@ -377,12 +415,16 @@ def run_cluster_job(
                     )
 
                     cluster_groups_payload.extend(created_payloads)
-                    clustered_shared_ids.update(request.id for request in compatible_members)
+                    clustered_shared_ids.update(
+                        request.id for request in compatible_members
+                    )
                     clusters_formed += 1
                     next_cluster_id += 1
 
         unmatched_shared_requests = [
-            request for request in shared_requests if request.id not in clustered_shared_ids
+            request
+            for request in shared_requests
+            if request.id not in clustered_shared_ids
         ]
         corridor_groups, _ = find_cross_cell_corridor_groups(unmatched_shared_requests)
         for corridor_group in corridor_groups:
@@ -436,7 +478,9 @@ def run_cluster_job(
 
         diagnostics = road_matching_diagnostics()
         diagnostics["requeued_singleton_rides"] = requeued
-        diagnostics["clustering_duration_ms"] = round((time.monotonic() - started) * 1000)
+        diagnostics["clustering_duration_ms"] = round(
+            (time.monotonic() - started) * 1000
+        )
         job_runs.finish(
             db,
             job_run,
@@ -459,21 +503,28 @@ def run_cluster_job(
             **diagnostics,
         }
 
+
 def run_demand_refresh_job(
     db: Session,
     lookback_days: int = 30,
     resolution: int = 9,
-    reference_time: Optional[datetime] = None,
-    triggered_by_user_id: Optional[int] = None,
+    reference_time: datetime | None = None,
+    triggered_by_user_id: int | None = None,
     is_scheduled: bool = True,
-) -> Dict:
+) -> dict:
     """Refresh demand forecasts and record the job outcome."""
     with job_runs.running(
-        db, "refresh_demand_snapshots", triggered_by_user_id=triggered_by_user_id, is_scheduled=is_scheduled
+        db,
+        "refresh_demand_snapshots",
+        triggered_by_user_id=triggered_by_user_id,
+        is_scheduled=is_scheduled,
     ) as job_run:
         ref_time = reference_time or datetime.now(timezone.utc)
         counts_by_h3 = count_requests_by_h3(
-            db, reference_time=ref_time, lookback_days=lookback_days, resolution=resolution
+            db,
+            reference_time=ref_time,
+            lookback_days=lookback_days,
+            resolution=resolution,
         )
         predictions = predict_zone_demands(
             db,
@@ -517,21 +568,30 @@ def run_demand_refresh_job(
             "lookback_days": lookback_days,
         }
 
+
 def run_vehicle_rebalance_job(
     db: Session,
     lookback_days: int = 30,
     max_zones: int = 10,
-    triggered_by_user_id: Optional[int] = None,
+    triggered_by_user_id: int | None = None,
     is_scheduled: bool = True,
-) -> Dict:
+) -> dict:
     """Generate rebalancing suggestions and record the job outcome."""
     with job_runs.running(
-        db, "rebalance_idle_vehicles", triggered_by_user_id=triggered_by_user_id, is_scheduled=is_scheduled
+        db,
+        "rebalance_idle_vehicles",
+        triggered_by_user_id=triggered_by_user_id,
+        is_scheduled=is_scheduled,
     ) as job_run:
-        idle_vehicles = db.query(Vehicle).filter(
-            Vehicle.mode == LIVE_MODE,
-            Vehicle.status == VEHICLE_IDLE,
-        ).order_by(Vehicle.id.asc()).all()
+        idle_vehicles = (
+            db.query(Vehicle)
+            .filter(
+                Vehicle.mode == LIVE_MODE,
+                Vehicle.status == VEHICLE_IDLE,
+            )
+            .order_by(Vehicle.id.asc())
+            .all()
+        )
         if not idle_vehicles:
             job_runs.finish(
                 db,
@@ -547,7 +607,9 @@ def run_vehicle_rebalance_job(
             }
 
         ref_time = datetime.now(timezone.utc)
-        demand_cells = count_requests_by_h3(db, reference_time=ref_time, lookback_days=lookback_days)
+        demand_cells = count_requests_by_h3(
+            db, reference_time=ref_time, lookback_days=lookback_days
+        )
         predictions = predict_zone_demands(
             db,
             h3_indexes=demand_cells.keys(),
@@ -589,7 +651,12 @@ def run_vehicle_rebalance_job(
         for vehicle in idle_vehicles:
             best_cell = min(
                 ranked_cells,
-                key=lambda cell: _haversine_meters(vehicle.lat or cell["lat"], vehicle.lng or cell["lng"], cell["lat"], cell["lng"]),
+                key=lambda cell: _haversine_meters(
+                    vehicle.lat or cell["lat"],
+                    vehicle.lng or cell["lng"],
+                    cell["lat"],
+                    cell["lng"],
+                ),
             )
             suggestion = VehicleRebalanceSuggestion(
                 job_run_id=job_run.id,
@@ -621,22 +688,26 @@ def run_vehicle_rebalance_job(
             "candidate_zones": len(ranked_cells),
         }
 
+
 @road_matching_batch()
 def run_auto_dispatch_pipeline(
     db: Session,
-    triggered_by_user_id: Optional[int] = None,
+    triggered_by_user_id: int | None = None,
     is_scheduled: bool = False,
     depot_lat: float = 12.9784,
     depot_lng: float = 77.6408,
     mode: str = LIVE_MODE,
-    demo_run_id: Optional[str] = None,
-) -> Dict:
+    demo_run_id: str | None = None,
+) -> dict:
     """Run full dispatch: cluster, route, assign."""
     mode = validate_ride_mode(mode)
     if mode == PRESENTATION_DEMO_MODE and not demo_run_id:
         raise ValueError("demo_run_id is required for presentation_demo mode")
     with job_runs.running(
-        db, "auto_dispatch_pipeline", triggered_by_user_id=triggered_by_user_id, is_scheduled=is_scheduled
+        db,
+        "auto_dispatch_pipeline",
+        triggered_by_user_id=triggered_by_user_id,
+        is_scheduled=is_scheduled,
     ) as job_run:
         recovery_query = db.query(RoutePlan).filter(
             RoutePlan.mode == mode,
@@ -651,7 +722,9 @@ def run_auto_dispatch_pipeline(
             db.flush()
         # Release offers stuck on a driver who went offline before accepting, so another online driver can take them.
         if mode == LIVE_MODE:
-            presence_cutoff = datetime.now(timezone.utc) - timedelta(seconds=DRIVER_PRESENCE_TIMEOUT_SECONDS)
+            presence_cutoff = datetime.now(timezone.utc) - timedelta(
+                seconds=DRIVER_PRESENCE_TIMEOUT_SECONDS
+            )
             stale_routes = (
                 db.query(RoutePlan)
                 .join(Vehicle, Vehicle.id == RoutePlan.vehicle_id)
@@ -668,7 +741,8 @@ def run_auto_dispatch_pipeline(
                 .all()
             )
             stale_routes = [
-                route for route in stale_routes
+                route
+                for route in stale_routes
                 if not route_plan_meta.is_driver_accepted(route)
             ]
             for stale_route in stale_routes:
@@ -677,7 +751,11 @@ def run_auto_dispatch_pipeline(
                     for waypoint in stale_route.waypoints
                     for ride_id in (waypoint.passenger_ids or [])
                 }
-                for ride in db.query(RideRequest).filter(RideRequest.id.in_(ride_ids)).all() if ride_ids else []:
+                for ride in (
+                    db.query(RideRequest).filter(RideRequest.id.in_(ride_ids)).all()
+                    if ride_ids
+                    else []
+                ):
                     if not is_terminal_ride(ride.status):
                         if ride.is_shared:
                             set_carpool_stage(ride, CARPOOL_CLUSTERED)
@@ -695,7 +773,9 @@ def run_auto_dispatch_pipeline(
                                 metadata={"previous_route_id": stale_route.route_id},
                             )
                 stale_route.status = ROUTE_CANCELLED
-                route_plan_meta.mark_cancelled(stale_route, "driver_offline_before_acceptance")
+                route_plan_meta.mark_cancelled(
+                    stale_route, "driver_offline_before_acceptance"
+                )
                 vehicle = stale_route.vehicle
                 if vehicle and vehicle.assigned_route_id == stale_route.route_id:
                     vehicle.assigned_route_id = None
@@ -721,14 +801,22 @@ def run_auto_dispatch_pipeline(
         clustered_rides = unassigned_clustered_rides_query(db, mode, demo_run_id).all()
 
         if not clustered_rides:
-            job_runs.finish(db, job_run, "partial" if matching_info["routing_failures"] else "success", {
-                "clusters_formed": cluster_res.get("clusters_formed", 0),
-                "routes_optimized": 0,
-                "assigned_rides": 0,
-                "message": ("Road matching incomplete; pending riders will be retried"
-                            if matching_info["routing_failures"] else "No unassigned clustered rides to dispatch"),
-                **matching_info,
-            })
+            job_runs.finish(
+                db,
+                job_run,
+                "partial" if matching_info["routing_failures"] else "success",
+                {
+                    "clusters_formed": cluster_res.get("clusters_formed", 0),
+                    "routes_optimized": 0,
+                    "assigned_rides": 0,
+                    "message": (
+                        "Road matching incomplete; pending riders will be retried"
+                        if matching_info["routing_failures"]
+                        else "No unassigned clustered rides to dispatch"
+                    ),
+                    **matching_info,
+                },
+            )
             db.commit()
             return {
                 "job_run_id": job_run.id,
@@ -738,13 +826,17 @@ def run_auto_dispatch_pipeline(
                 **matching_info,
             }
 
-        virtual_stop_ids = sorted({r.virtual_stop_id for r in clustered_rides if r.virtual_stop_id})
+        virtual_stop_ids = sorted(
+            {r.virtual_stop_id for r in clustered_rides if r.virtual_stop_id}
+        )
         virtual_stop_query = db.query(VirtualStop).filter(
             VirtualStop.id.in_(virtual_stop_ids),
             VirtualStop.mode == mode,
         )
         if mode == PRESENTATION_DEMO_MODE:
-            virtual_stop_query = virtual_stop_query.filter(VirtualStop.demo_run_id == demo_run_id)
+            virtual_stop_query = virtual_stop_query.filter(
+                VirtualStop.demo_run_id == demo_run_id
+            )
         virtual_stops = virtual_stop_query.all()
 
         vehicle_scope = db.query(Vehicle)
@@ -770,23 +862,34 @@ def run_auto_dispatch_pipeline(
         else:
             vehicle_scope = vehicle_scope.filter(Vehicle.mode == LIVE_MODE)
             # Vehicle "idle" alone is no proof anyone can accept; require a driver who recently opened the app.
-            presence_cutoff = datetime.now(timezone.utc) - timedelta(seconds=DRIVER_PRESENCE_TIMEOUT_SECONDS)
-            vehicle_scope = vehicle_scope.join(User, User.id == Vehicle.driver_user_id).filter(
+            presence_cutoff = datetime.now(timezone.utc) - timedelta(
+                seconds=DRIVER_PRESENCE_TIMEOUT_SECONDS
+            )
+            vehicle_scope = vehicle_scope.join(
+                User, User.id == Vehicle.driver_user_id
+            ).filter(
                 User.role == "driver",
                 User.driver_status == "active",
                 User.driver_last_seen_at.isnot(None),
                 User.driver_last_seen_at >= presence_cutoff,
             )
-        idle_vehicles = available_vehicles_query(vehicle_scope).order_by(Vehicle.id.asc()).all()
+        idle_vehicles = (
+            available_vehicles_query(vehicle_scope).order_by(Vehicle.id.asc()).all()
+        )
 
         if not idle_vehicles or not virtual_stops:
-            job_runs.finish(db, job_run, "partial" if matching_info["routing_failures"] else "success", {
-                "clusters_formed": cluster_res.get("clusters_formed", 0),
-                "routes_optimized": 0,
-                "idle_vehicles": len(idle_vehicles),
-                "message": "No idle vehicles available for dispatch",
-                **matching_info,
-            })
+            job_runs.finish(
+                db,
+                job_run,
+                "partial" if matching_info["routing_failures"] else "success",
+                {
+                    "clusters_formed": cluster_res.get("clusters_formed", 0),
+                    "routes_optimized": 0,
+                    "idle_vehicles": len(idle_vehicles),
+                    "message": "No idle vehicles available for dispatch",
+                    **matching_info,
+                },
+            )
             db.commit()
             return {
                 "job_run_id": job_run.id,
@@ -805,7 +908,9 @@ def run_auto_dispatch_pipeline(
             request_statuses=(RIDE_CLUSTERED,),
         )
         matching_info.update(road_matching_diagnostics())
-        matching_info["route_planning_duration_ms"] = round((time.monotonic() - route_started) * 1000)
+        matching_info["route_planning_duration_ms"] = round(
+            (time.monotonic() - route_started) * 1000
+        )
         matching_info["idle_vehicles"] = len(idle_vehicles)
 
         routes_count = 0
@@ -838,7 +943,10 @@ def run_auto_dispatch_pipeline(
                     message=f"Your {'carpool' if is_carpool else 'ride'} has been assigned to vehicle {actual_vehicle.license_plate}.",
                     related_entity_type="route_plan",
                     related_entity_id=persisted.route_plan.id,
-                    metadata={"route_id": persisted.route_id, "vehicle_id": actual_vehicle.id},
+                    metadata={
+                        "route_id": persisted.route_id,
+                        "vehicle_id": actual_vehicle.id,
+                    },
                 )
             if actual_vehicle.driver_user_id:
                 create_notification(
@@ -848,7 +956,8 @@ def run_auto_dispatch_pipeline(
                     title="New route assigned",
                     message=(
                         f"Carpool run {persisted.route_id} is ready for your vehicle {actual_vehicle.license_plate}."
-                        if is_carpool else f"A private ride is ready for vehicle {actual_vehicle.license_plate}."
+                        if is_carpool
+                        else f"A private ride is ready for vehicle {actual_vehicle.license_plate}."
                     ),
                     related_entity_type="route_plan",
                     related_entity_id=persisted.route_plan.id,
@@ -860,13 +969,20 @@ def run_auto_dispatch_pipeline(
                 )
             routes_count += 1
 
-        matching_info["unassigned_clustered_rides"] = max(0, len(clustered_rides) - assigned_rides_count)
-        job_runs.finish(db, job_run, "partial" if matching_info["routing_failures"] else "success", {
-            "clusters_formed": cluster_res.get("clusters_formed", 0),
-            "routes_optimized": routes_count,
-            "assigned_rides": assigned_rides_count,
-            **matching_info,
-        })
+        matching_info["unassigned_clustered_rides"] = max(
+            0, len(clustered_rides) - assigned_rides_count
+        )
+        job_runs.finish(
+            db,
+            job_run,
+            "partial" if matching_info["routing_failures"] else "success",
+            {
+                "clusters_formed": cluster_res.get("clusters_formed", 0),
+                "routes_optimized": routes_count,
+                "assigned_rides": assigned_rides_count,
+                **matching_info,
+            },
+        )
         db.commit()
         return {
             "job_run_id": job_run.id,
@@ -876,26 +992,33 @@ def run_auto_dispatch_pipeline(
             **matching_info,
         }
 
+
 def simulate_rides_query(db: Session):
     """The serving-ride selection used by the simulator and the EXPLAIN script."""
-    return db.query(RideRequest).options(
-        load_only(
-            RideRequest.id,
-            RideRequest.user_id,
-            RideRequest.is_shared,
-            RideRequest.virtual_stop_id,
-            RideRequest.status,
+    return (
+        db.query(RideRequest)
+        .options(
+            load_only(
+                RideRequest.id,
+                RideRequest.user_id,
+                RideRequest.is_shared,
+                RideRequest.virtual_stop_id,
+                RideRequest.status,
+            )
         )
-    ).filter(
-        RideRequest.mode == PRESENTATION_DEMO_MODE,
-        RideRequest.status.in_(RIDE_SERVING_STATUSES),
-        RideRequest.virtual_stop_id.isnot(None),
+        .filter(
+            RideRequest.mode == PRESENTATION_DEMO_MODE,
+            RideRequest.status.in_(RIDE_SERVING_STATUSES),
+            RideRequest.virtual_stop_id.isnot(None),
+        )
     )
 
 
-def run_simulate_ride_dispatch_job(db: Session, is_scheduled: bool = True) -> Dict:
+def run_simulate_ride_dispatch_job(db: Session, is_scheduled: bool = True) -> dict:
     """Advance presentation-demo rides only; live rides require driver actions."""
-    with job_runs.running(db, "simulate_ride_dispatch", is_scheduled=is_scheduled) as job_run:
+    with job_runs.running(
+        db, "simulate_ride_dispatch", is_scheduled=is_scheduled
+    ) as job_run:
         active_rides = simulate_rides_query(db).all()
 
         stop_ids = {ride.virtual_stop_id for ride in active_rides if not ride.is_shared}
@@ -913,18 +1036,29 @@ def run_simulate_ride_dispatch_job(db: Session, is_scheduled: bool = True) -> Di
         if plan_ids:
             for plan in (
                 db.query(RoutePlan)
-                .options(load_only(RoutePlan.id, RoutePlan.status, RoutePlan.vehicle_id, RoutePlan.route_metadata))
+                .options(
+                    load_only(
+                        RoutePlan.id,
+                        RoutePlan.status,
+                        RoutePlan.vehicle_id,
+                        RoutePlan.route_metadata,
+                    )
+                )
                 .filter(RoutePlan.id.in_(plan_ids), RoutePlan.status == ROUTE_SOLVED)
                 .all()
             ):
                 plans_by_id[plan.id] = plan
 
-        vehicle_ids = {plan.vehicle_id for plan in plans_by_id.values() if plan.vehicle_id}
+        vehicle_ids = {
+            plan.vehicle_id for plan in plans_by_id.values() if plan.vehicle_id
+        }
         vehicles_by_id = {}
         if vehicle_ids:
             for vehicle in (
                 db.query(Vehicle)
-                .options(load_only(Vehicle.id, Vehicle.status, Vehicle.assigned_route_id))
+                .options(
+                    load_only(Vehicle.id, Vehicle.status, Vehicle.assigned_route_id)
+                )
                 .filter(Vehicle.id.in_(vehicle_ids))
                 .all()
             ):
@@ -965,12 +1099,20 @@ def run_simulate_ride_dispatch_job(db: Session, is_scheduled: bool = True) -> Di
                     message=f"Your ride request #{ride.id} changed from {old_status} to {new_status}.",
                     related_entity_type="ride_request",
                     related_entity_id=ride.id,
-                    metadata={"old_status": old_status, "new_status": new_status, "ride_id": ride.id},
+                    metadata={
+                        "old_status": old_status,
+                        "new_status": new_status,
+                        "ride_id": ride.id,
+                    },
                 )
                 updates_count += 1
 
                 # If done, free the already-preloaded vehicle if nothing else serves the stop.
-                if new_status == RIDE_COMPLETED and ride.virtual_stop_id and route_plan.vehicle_id:
+                if (
+                    new_status == RIDE_COMPLETED
+                    and ride.virtual_stop_id
+                    and route_plan.vehicle_id
+                ):
                     veh = vehicles_by_id.get(route_plan.vehicle_id)
                     if veh:
                         other_active = active_counts.get(ride.virtual_stop_id, 0) - 1
@@ -987,7 +1129,8 @@ def run_simulate_ride_dispatch_job(db: Session, is_scheduled: bool = True) -> Di
         db.commit()
         return {"job_run_id": job_run.id, "updates_count": updates_count}
 
-def run_scheduled_auto_dispatch_job(db: Session) -> Dict:
+
+def run_scheduled_auto_dispatch_job(db: Session) -> dict:
     """Run live dispatch from the worker and mark it as scheduled."""
     return run_auto_dispatch_pipeline(db, is_scheduled=True)
 
@@ -998,7 +1141,7 @@ def _as_aware(value):
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _claim_optimize_job(db: Session) -> Optional[JobRun]:
+def _claim_optimize_job(db: Session) -> JobRun | None:
     """Claim one queued optimize job; SKIP LOCKED on Postgres, re-checked update on SQLite."""
     now = datetime.now(timezone.utc)
     running_jobs = (
@@ -1009,7 +1152,9 @@ def _claim_optimize_job(db: Session) -> Optional[JobRun]:
     changed = False
     for job in running_jobs:
         started = _as_aware(job.started_at)
-        if started and started < now - timedelta(seconds=shared_ride_solver_time_limit() + 60):
+        if started and started < now - timedelta(
+            seconds=shared_ride_solver_time_limit() + 60
+        ):
             job.status = "failed"
             job.error_message = "Optimize worker timed out"
             job.finished_at = now
@@ -1040,7 +1185,12 @@ def _claim_optimize_job(db: Session) -> Optional[JobRun]:
         db.query(JobRun)
         .filter(JobRun.id == job.id, JobRun.status == "queued")
         .update(
-            {"status": "running", "started_at": now, "finished_at": None, "error_message": None},
+            {
+                "status": "running",
+                "started_at": now,
+                "finished_at": None,
+                "error_message": None,
+            },
             synchronize_session=False,
         )
     )
@@ -1051,7 +1201,7 @@ def _claim_optimize_job(db: Session) -> Optional[JobRun]:
     return job
 
 
-def run_optimize_jobs(db: Session) -> Dict:
+def run_optimize_jobs(db: Session) -> dict:
     """Claim and execute one queued /route/optimize/async job."""
     job = _claim_optimize_job(db)
     if job is None:
@@ -1067,8 +1217,12 @@ def run_optimize_jobs(db: Session) -> Dict:
         user = db.query(User).filter(User.id == job.triggered_by_user_id).first()
         if user is None:
             raise ValueError("Optimize job owner no longer exists")
-        result = run_route_optimization(db, VRPRequest.model_validate(request_data), user)
+        result = run_route_optimization(
+            db, VRPRequest.model_validate(request_data), user
+        )
         job = db.query(JobRun).filter(JobRun.id == job_id).first()
+        if job is None:
+            raise ValueError("Optimize job no longer exists")
         job.status = "succeeded"
         job.finished_at = datetime.now(timezone.utc)
         job.error_message = None
@@ -1083,12 +1237,15 @@ def run_optimize_jobs(db: Session) -> Dict:
             job.finished_at = datetime.now(timezone.utc)
             job.error_message = str(getattr(exc, "detail", exc))[:1000]
             db.commit()
-        logger.warning("optimize job %s failed: %s", job_id, exc.__class__.__name__)
+        logger.warning(
+            "optimize job %s failed: %s", job_id, exc.__class__.__name__, exc_info=True
+        )
         return {"processed": 1, "job_id": job_id, "status": "failed"}
 
 
 async def _run_periodic(name: str, interval_seconds: int, runner):
     """Run a background job repeatedly at the configured interval."""
+
     def run_once() -> None:
         # Runners do blocking DB/routing/solver work, so they stay off FastAPI's event loop.
         db = SessionLocal()
@@ -1137,11 +1294,49 @@ def start_background_jobs() -> None:
     loop = asyncio.get_running_loop()
     _TASKS.clear()
     # Live rides need the whole chain (cluster -> corridor match -> PDP -> assignment); the standalone cluster job is admin-only.
-    _TASKS.append(loop.create_task(_run_periodic("auto_dispatch_pipeline", AUTO_DISPATCH_INTERVAL_SECONDS, run_scheduled_auto_dispatch_job)))
-    _TASKS.append(loop.create_task(_run_periodic("refresh_demand_snapshots", DEMAND_INTERVAL_SECONDS, run_demand_refresh_job)))
-    _TASKS.append(loop.create_task(_run_periodic("rebalance_idle_vehicles", REBALANCE_INTERVAL_SECONDS, run_vehicle_rebalance_job)))
-    _TASKS.append(loop.create_task(_run_periodic("simulate_ride_dispatch", SIMULATE_DISPATCH_INTERVAL_SECONDS, run_simulate_ride_dispatch_job)))
-    _TASKS.append(loop.create_task(_run_periodic("optimize_route_jobs", OPTIMIZE_JOB_POLL_SECONDS, run_optimize_jobs)))
+    _TASKS.append(
+        loop.create_task(
+            _run_periodic(
+                "auto_dispatch_pipeline",
+                AUTO_DISPATCH_INTERVAL_SECONDS,
+                run_scheduled_auto_dispatch_job,
+            )
+        )
+    )
+    _TASKS.append(
+        loop.create_task(
+            _run_periodic(
+                "refresh_demand_snapshots",
+                DEMAND_INTERVAL_SECONDS,
+                run_demand_refresh_job,
+            )
+        )
+    )
+    _TASKS.append(
+        loop.create_task(
+            _run_periodic(
+                "rebalance_idle_vehicles",
+                REBALANCE_INTERVAL_SECONDS,
+                run_vehicle_rebalance_job,
+            )
+        )
+    )
+    _TASKS.append(
+        loop.create_task(
+            _run_periodic(
+                "simulate_ride_dispatch",
+                SIMULATE_DISPATCH_INTERVAL_SECONDS,
+                run_simulate_ride_dispatch_job,
+            )
+        )
+    )
+    _TASKS.append(
+        loop.create_task(
+            _run_periodic(
+                "optimize_route_jobs", OPTIMIZE_JOB_POLL_SECONDS, run_optimize_jobs
+            )
+        )
+    )
 
 
 async def stop_background_jobs() -> None:
@@ -1149,14 +1344,14 @@ async def stop_background_jobs() -> None:
     if not _TASKS:
         STATE.running = False
         return
-    for task in list(_TASKS):
+    for task in _TASKS:
         task.cancel()
     await asyncio.gather(*_TASKS, return_exceptions=True)
     _TASKS.clear()
     STATE.running = False
 
 
-def get_background_job_state() -> Dict:
+def get_background_job_state() -> dict:
     """Return scheduler state for each background job."""
     return {
         "running": STATE.running,

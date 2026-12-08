@@ -1,6 +1,7 @@
 import os
 import sys
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 # Load backend/.env; process env takes precedence.
@@ -33,9 +34,13 @@ if not LOCAL_JWT_SECRET or LOCAL_JWT_SECRET == _LOCAL_JWT_PLACEHOLDER:
         "LOCAL_JWT_SECRET is required. Set a strong random value in "
         "backend/.env (see backend/.env.example)."
     )
-LOCAL_JWT_EXPIRES_MINUTES = int(os.getenv("LOCAL_JWT_EXPIRES_MINUTES", "10080"))  # 7 days
+LOCAL_JWT_EXPIRES_MINUTES = int(
+    os.getenv("LOCAL_JWT_EXPIRES_MINUTES", "10080")
+)  # 7 days
 CLERK_AUDIENCE = os.getenv("CLERK_AUDIENCE", "")
-CLERK_ALLOW_NATIVE_CLIENTS = os.getenv("CLERK_ALLOW_NATIVE_CLIENTS", "false").lower() == "true"
+CLERK_ALLOW_NATIVE_CLIENTS = (
+    os.getenv("CLERK_ALLOW_NATIVE_CLIENTS", "false").lower() == "true"
+)
 CLERK_SECRET_KEY = os.getenv("CLERK_SECRET_KEY", "").strip()
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 PROCESS_ROLE = os.getenv("PROCESS_ROLE", "api").lower()
@@ -43,8 +48,12 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 # Only read by the demo seeder; kept here so it is parsed in one place.
 SEED_ADMIN_PASSWORD = os.getenv("SEED_ADMIN_PASSWORD", "").strip()
 SEED_DEMO_PASSWORD = os.getenv("SEED_DEMO_PASSWORD", "").strip()
-ENABLE_TRACKING_BROADCAST = os.getenv("ENABLE_TRACKING_BROADCAST", "true").lower() == "true"
-TRACKING_BROADCAST_INTERVAL_SECONDS = float(os.getenv("TRACKING_BROADCAST_INTERVAL_SECONDS", "2"))
+ENABLE_TRACKING_BROADCAST = (
+    os.getenv("ENABLE_TRACKING_BROADCAST", "true").lower() == "true"
+)
+TRACKING_BROADCAST_INTERVAL_SECONDS = float(
+    os.getenv("TRACKING_BROADCAST_INTERVAL_SECONDS", "2")
+)
 # OR-Tools budgets; small pools finish quickly, large pools keep the old ceiling.
 ROUTE_SOLVER_MIN_SECONDS = int(os.getenv("ROUTE_SOLVER_MIN_SECONDS", "2"))
 ROUTE_SOLVER_MAX_SECONDS = int(os.getenv("ROUTE_SOLVER_MAX_SECONDS", "15"))
@@ -53,9 +62,13 @@ DB_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "10"))
 DB_MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "20"))
 DB_POOL_TIMEOUT = int(os.getenv("DB_POOL_TIMEOUT", "30"))
 # Opt-in: run dispatch jobs in API for local dev.
-ENABLE_BACKGROUND_JOBS_IN_API = os.getenv("ENABLE_BACKGROUND_JOBS_IN_API", "false").lower() == "true"
+ENABLE_BACKGROUND_JOBS_IN_API = (
+    os.getenv("ENABLE_BACKGROUND_JOBS_IN_API", "false").lower() == "true"
+)
 # Non-overlapping dispatch ticks; bounded so a bad setting cannot busy-loop.
-AUTO_DISPATCH_INTERVAL_SECONDS = max(2, int(os.getenv("AUTO_DISPATCH_INTERVAL_SECONDS", "5")))
+AUTO_DISPATCH_INTERVAL_SECONDS = max(
+    2, int(os.getenv("AUTO_DISPATCH_INTERVAL_SECONDS", "5"))
+)
 STADIA_API_KEY = os.getenv("STADIA_API_KEY", "").strip()
 STADIA_GEOCODER_URL = os.getenv(
     "STADIA_GEOCODER_URL", "https://api.stadiamaps.com/geocoding/v1"
@@ -73,12 +86,12 @@ STADIA_MAP_MATCH_URL = os.getenv(
     "STADIA_MAP_MATCH_URL", "https://api.stadiamaps.com/map_match/v1"
 ).rstrip("/")
 STADIA_ROUTING_COSTING = os.getenv("STADIA_ROUTING_COSTING", "auto").strip()
-STADIA_TILES_URL = os.getenv(
-    "STADIA_TILES_URL", "https://tiles.stadiamaps.com"
-).rstrip("/")
-STADIA_MAP_STYLE_PATH = os.getenv(
-    "STADIA_MAP_STYLE_PATH", "styles/alidade_smooth.json"
-).strip().lstrip("/")
+STADIA_TILES_URL = os.getenv("STADIA_TILES_URL", "https://tiles.stadiamaps.com").rstrip(
+    "/"
+)
+STADIA_MAP_STYLE_PATH = (
+    os.getenv("STADIA_MAP_STYLE_PATH", "styles/alidade_smooth.json").strip().lstrip("/")
+)
 # Per-process Stadia response cache; disabled or extra workers each multiply upstream calls.
 STADIA_CACHE_ENABLED = os.getenv("STADIA_CACHE_ENABLED", "true").lower() == "true"
 STADIA_CACHE_MAX_ENTRIES = int(os.getenv("STADIA_CACHE_MAX_ENTRIES", "2000"))
@@ -86,10 +99,14 @@ STADIA_CACHE_MAX_ENTRIES = int(os.getenv("STADIA_CACHE_MAX_ENTRIES", "2000"))
 # Per-client throttling for endpoints and downstream services — NOT DDoS protection, which belongs at the edge.
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"
 RATE_LIMIT_DEFAULT_PER_MINUTE = int(os.getenv("RATE_LIMIT_DEFAULT_PER_MINUTE", "120"))
-MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", "1048576"))  # 1 MiB; JSON-only API, capped before buffering
+MAX_BODY_BYTES = int(
+    os.getenv("MAX_BODY_BYTES", "1048576")
+)  # 1 MiB; JSON-only API, capped before buffering
 
 # Internal Prometheus for the admin Monitoring panel; absent unless the `monitoring` profile runs, and treated as "not installed" rather than an error.
-PROMETHEUS_BASE_URL = os.getenv("PROMETHEUS_BASE_URL", "http://prometheus:9090").strip().rstrip("/")
+PROMETHEUS_BASE_URL = (
+    os.getenv("PROMETHEUS_BASE_URL", "http://prometheus:9090").strip().rstrip("/")
+)
 
 # Razorpay payments. KEY_SECRET/WEBHOOK_SECRET must NEVER reach the frontend.
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()

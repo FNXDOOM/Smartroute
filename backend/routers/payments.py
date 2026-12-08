@@ -2,7 +2,6 @@
 
 import json
 import logging
-from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.exc import IntegrityError
@@ -42,7 +41,7 @@ _limit_orders_per_user = enforce_user_rate_limit("payments_create_order", 15, 60
 _limit_verify_per_user = enforce_user_rate_limit("payments_verify", 30, 600)
 
 # Injected in tests. Production default reads config lazily at call time.
-_client: Optional[RazorpayClient] = None
+_client: RazorpayClient | None = None
 
 
 def _get_client() -> RazorpayClient:
@@ -82,22 +81,30 @@ def _route_distance_km(ride: RideRequest) -> float:
     from utils.geo import haversine_meters
 
     try:
-        from services.stadia_client import extract_route_details, route as stadia_route
+        from services.stadia_client import extract_route_details
+        from services.stadia_client import route as stadia_route
 
-        data = stadia_route(ride.pickup_lat, ride.pickup_lng, ride.dest_lat, ride.dest_lng)
+        data = stadia_route(
+            ride.pickup_lat, ride.pickup_lng, ride.dest_lat, ride.dest_lng
+        )
         details = extract_route_details(data)
         distance_km = float(details.get("distanceMeters") or 0) / 1000.0
         if distance_km > 0:
             return distance_km
     except Exception as exc:  # noqa: BLE001 — provider outage must not block booking
-        logger.warning("Route distance unavailable (%s); using haversine fallback", exc.__class__.__name__)
-    meters = haversine_meters(ride.pickup_lat, ride.pickup_lng, ride.dest_lat, ride.dest_lng)
+        logger.warning(
+            "Route distance unavailable (%s); using haversine fallback",
+            exc.__class__.__name__,
+        )
+    meters = haversine_meters(
+        ride.pickup_lat, ride.pickup_lng, ride.dest_lat, ride.dest_lng
+    )
     return meters / 1000.0
 
 
 def _resolve_ride_amount(
-    db: Session, current_user: User, ride_request_id: Optional[int], ride_option_id: str
-) -> tuple[Optional[int], int]:
+    db: Session, current_user: User, ride_request_id: int | None, ride_option_id: str
+) -> tuple[int | None, int]:
     """Validate the ride and return (ride_id, amount_paise) using server-side data only."""
     if ride_option_id not in VALID_FARE_IDS:
         raise HTTPException(
@@ -116,19 +123,34 @@ def _resolve_ride_amount(
                 detail=f"Ride request #{ride_request_id} not found",
             )
         if ride.status == "cancelled":
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot pay for a cancelled ride")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot pay for a cancelled ride",
+            )
         if ride.status != "completed":
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Payment is available only after the ride is completed")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment is available only after the ride is completed",
+            )
         if ride.ride_option_id not in VALID_FARE_IDS:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This ride has no valid stored fare option")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This ride has no valid stored fare option",
+            )
         if ride_option_id != ride.ride_option_id:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Payment option does not match the booked ride")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment option does not match the booked ride",
+            )
         ride_option_id = ride.ride_option_id
         ride_id = ride.id
         distance_km = _route_distance_km(ride)
 
     if ride_id is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A completed ride is required for payment")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A completed ride is required for payment",
+        )
     try:
         amount = compute_fare_amount_paise(ride_option_id, distance_km)
     except ValueError as exc:
@@ -168,7 +190,9 @@ def _fire_payment_notification(db: Session, payment: Payment, outcome: str) -> N
     except Exception as exc:  # noqa: BLE001 — never fail the payment over a notification
         db.rollback()
         logger.warning(
-            "Payment notification failed (payment_id=%d): %s", payment.id, exc.__class__.__name__
+            "Payment notification failed (payment_id=%d): %s",
+            payment.id,
+            exc.__class__.__name__,
         )
 
 
@@ -191,7 +215,7 @@ def create_payment_order(
     )
 
     # If the ride already has a paid payment, block duplicate charging.
-    payment: Optional[Payment] = None
+    payment: Payment | None = None
     if ride_id is not None:
         existing_paid = (
             db.query(Payment)
@@ -215,7 +239,9 @@ def create_payment_order(
             .order_by(Payment.id.desc())
             .first()
         )
-        if resumable is not None and (resumable.amount != amount or resumable.currency != "INR"):
+        if resumable is not None and (
+            resumable.amount != amount or resumable.currency != "INR"
+        ):
             # A new quote cannot prove that the earlier order was not charged.
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -325,18 +351,20 @@ def create_payment_order(
         amount,
     )
 
-    return PaymentCheckoutResponse(
-        payment_id=payment.id,
-        internal_order_id=payment.id,
-        razorpay_key_id=RAZORPAY_KEY_ID,
-        razorpay_order_id=order_id,
-        amount=payment.amount,
-        currency=payment.currency,
-        customer_name=current_user.name,
-        customer_email=current_user.email,
-        customer_phone=current_user.phone or None,
-        ride_request_id=payment.ride_request_id,
-        ride_option_name=payment_in.ride_option_id,
+    return PaymentCheckoutResponse.model_validate(
+        {
+            "payment_id": payment.id,
+            "internal_order_id": payment.id,
+            "razorpay_key_id": RAZORPAY_KEY_ID,
+            "razorpay_order_id": order_id,
+            "amount": payment.amount,
+            "currency": payment.currency,
+            "customer_name": current_user.name,
+            "customer_email": current_user.email,
+            "customer_phone": current_user.phone or None,
+            "ride_request_id": payment.ride_request_id,
+            "ride_option_name": payment_in.ride_option_id,
+        }
     )
 
 
@@ -407,7 +435,9 @@ def verify_payment(
 
     # 2. Defence in depth: confirm through the Razorpay API that the payment belongs to the stored order and matches amount/currency/state.
     try:
-        rzp_payment = _require_razorpay_configured().fetch_payment(verify_in.razorpay_payment_id)
+        rzp_payment = _require_razorpay_configured().fetch_payment(
+            verify_in.razorpay_payment_id
+        )
     except RazorpayError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -421,7 +451,10 @@ def verify_payment(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Payment does not belong to this order",
         )
-    if int(rzp_payment.get("amount", -1)) != payment.amount or rzp_payment.get("currency") != payment.currency:
+    if (
+        int(rzp_payment.get("amount", -1)) != payment.amount
+        or rzp_payment.get("currency") != payment.currency
+    ):
         payment.failure_reason = "amount_mismatch"
         db.commit()
         raise HTTPException(
@@ -452,19 +485,29 @@ def verify_payment(
             "razorpay_order_id": verify_in.razorpay_order_id,
         }
     }
-    changed = db.query(Payment).filter(
-        Payment.id == payment.id, Payment.status.in_(("created", "pending")),
-    ).update({
-        Payment.status: "paid",
-        Payment.verified: 1,
-        Payment.razorpay_payment_id: verify_in.razorpay_payment_id,
-        Payment.razorpay_metadata: metadata,
-        Payment.failure_reason: None,
-    }, synchronize_session=False)
+    changed = (
+        db.query(Payment)
+        .filter(
+            Payment.id == payment.id,
+            Payment.status.in_(("created", "pending")),
+        )
+        .update(
+            {
+                Payment.status: "paid",
+                Payment.verified: 1,
+                Payment.razorpay_payment_id: verify_in.razorpay_payment_id,
+                Payment.razorpay_metadata: metadata,
+                Payment.failure_reason: None,
+            },
+            synchronize_session=False,
+        )
+    )
     db.commit()
     db.refresh(payment)
     if payment.status != "paid" or payment.verified != 1:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Payment is no longer payable")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Payment is no longer payable"
+        )
 
     logger.info("Payment verified: payment_id=%d amount=%d", payment.id, payment.amount)
 
@@ -531,7 +574,9 @@ async def razorpay_webhook(
         return WebhookResponse(received=True)
 
     # A refund is terminal, including when callbacks arrive out of order.
-    if payment.status == "refunded" or (payment.status == "paid" and event != "refund.processed"):
+    if payment.status == "refunded" or (
+        payment.status == "paid" and event != "refund.processed"
+    ):
         return WebhookResponse(received=True)
 
     if event == "payment.captured":
@@ -564,7 +609,7 @@ async def razorpay_webhook(
     return WebhookResponse(received=True)
 
 
-@router.get("/mine", response_model=List[PaymentResponse])
+@router.get("/mine", response_model=list[PaymentResponse])
 def list_my_payments(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),

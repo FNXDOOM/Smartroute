@@ -1,7 +1,4 @@
-from typing import Optional
-
 from sqlalchemy.orm import Query
-
 
 LIVE_MODE = "live"
 PRESENTATION_DEMO_MODE = "presentation_demo"
@@ -16,7 +13,9 @@ def validate_ride_mode(mode: str) -> str:
     return normalized
 
 
-def apply_ride_scope(query: Query, mode: str = LIVE_MODE, demo_run_id: Optional[str] = None) -> Query:
+def apply_ride_scope(
+    query: Query, mode: str = LIVE_MODE, demo_run_id: str | None = None
+) -> Query:
     """Scope query to separate live and demo data."""
     normalized = validate_ride_mode(mode)
     query = query.filter_by(mode=normalized)

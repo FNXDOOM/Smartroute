@@ -1,6 +1,5 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
@@ -47,7 +46,7 @@ def predict_demand_for_point(
     latitude: float = Query(..., ge=-90, le=90),
     longitude: float = Query(..., ge=-180, le=180),
     resolution: int = Query(9, ge=0, le=15),
-    reference_time: Optional[datetime] = Query(None),
+    reference_time: datetime | None = Query(None),
     lookback_days: int = Query(30, ge=1, le=365),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -81,7 +80,7 @@ def predict_demand_heatmap(
     max_lat: float = Query(..., ge=-90, le=90),
     max_lng: float = Query(..., ge=-180, le=180),
     resolution: int = Query(9, ge=0, le=15),
-    reference_time: Optional[datetime] = Query(None),
+    reference_time: datetime | None = Query(None),
     lookback_days: int = Query(30, ge=1, le=365),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -109,19 +108,19 @@ def predict_demand_heatmap(
         )
         if snapshot_rows:
             return DemandHeatmapResponse(
-                    status="ok",
-                    reference_time=threshold,
-                    cells=[
-                        DemandHeatmapCell(
-                            h3_index=row.h3_index,
-                            latitude=row.lat,
-                            longitude=row.lng,
-                            historical_request_count=row.historical_request_count,
-                            predicted_demand=row.predicted_demand,
-                        )
-                        for row in snapshot_rows
-                    ],
-                )
+                status="ok",
+                reference_time=threshold,
+                cells=[
+                    DemandHeatmapCell(
+                        h3_index=row.h3_index,
+                        latitude=row.lat,
+                        longitude=row.lng,
+                        historical_request_count=row.historical_request_count,
+                        predicted_demand=row.predicted_demand,
+                    )
+                    for row in snapshot_rows
+                ],
+            )
 
     query = (
         db.query(RideRequest)
@@ -137,9 +136,11 @@ def predict_demand_heatmap(
     )
     rides = query.all()
 
-    grouped_h3_indexes: Dict[str, int] = defaultdict(int)
+    grouped_h3_indexes: dict[str, int] = defaultdict(int)
     for ride in rides:
-        h3_index = ride.h3_index or get_h3_index(ride.pickup_lat, ride.pickup_lng, resolution=resolution)
+        h3_index = ride.h3_index or get_h3_index(
+            ride.pickup_lat, ride.pickup_lng, resolution=resolution
+        )
         grouped_h3_indexes[h3_index] += 1
 
     if not grouped_h3_indexes:
@@ -152,7 +153,7 @@ def predict_demand_heatmap(
         h3_indexes=grouped_h3_indexes.keys(),
     )
 
-    cells: List[DemandHeatmapCell] = []
+    cells: list[DemandHeatmapCell] = []
     for cell in cells_payload:
         cell_lat, cell_lng = get_h3_center(cell["h3_index"])
         cells.append(

@@ -3,6 +3,8 @@
 import asyncio
 import math
 import time
+from itertools import pairwise
+from typing import TypedDict
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
@@ -16,8 +18,10 @@ CITY_METRES = (111_195 * math.cos(math.radians(CENTRE[1])), 111_195)
 # Synthetic waypoints in metres; this feed needs neither a database nor OSRM.
 TRIPS = tuple(
     tuple(
-        (CENTRE[0] + (x + col * 480) / CITY_METRES[0],
-         CENTRE[1] + (y + row * 390) / CITY_METRES[1])
+        (
+            CENTRE[0] + (x + col * 480) / CITY_METRES[0],
+            CENTRE[1] + (y + row * 390) / CITY_METRES[1],
+        )
         for x, y in ((0, 0), (120, 20), (140, 110), (230, 145), (310, 90))
     )
     for row in range(-1, 2)
@@ -25,11 +29,22 @@ TRIPS = tuple(
 )
 EPOCH = time.monotonic()
 
+Trip = tuple[tuple[float, float], ...]
 
-def track(coords, kind, elapsed):
+
+class VehiclePosition(TypedDict):
+    lat: float
+    lng: float
+    heading: float
+    status: str
+    revision: int
+    pickupDistance: float
+
+
+def track(coords: Trip, kind: str, elapsed: float) -> VehiclePosition | None:
     vectors = [
         ((b[0] - a[0]) * CITY_METRES[0], (b[1] - a[1]) * CITY_METRES[1])
-        for a, b in zip(coords, coords[1:])
+        for a, b in pairwise(coords)
     ]
     lengths = [math.hypot(*vector) for vector in vectors]
     pickup = sum(lengths[:2])
@@ -49,11 +64,17 @@ def track(coords, kind, elapsed):
     for i, length in enumerate(lengths):
         if left <= length or i == len(lengths) - 1:
             t = min(1, left / length)
-            a, b = coords[i:i + 2]
+            a, b = coords[i : i + 2]
             lng, lat = (a[j] + (b[j] - a[j]) * t for j in range(2))
             heading = math.degrees(math.atan2(*vectors[i])) % 360
-            return dict(lat=lat, lng=lng, heading=heading, status=status,
-                        revision=int(revision), pickupDistance=pickup)
+            return {
+                "lat": lat,
+                "lng": lng,
+                "heading": heading,
+                "status": status,
+                "revision": int(revision),
+                "pickupDistance": pickup,
+            }
         left -= length
 
 
@@ -61,8 +82,10 @@ def track(coords, kind, elapsed):
 async def vehicles(socket: WebSocket):
     origin = socket.headers.get("origin")
     if origin and origin not in {
-        "http://localhost:5173", "http://127.0.0.1:5173",
-        "http://localhost:4173", "http://127.0.0.1:4173",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
     }:
         await socket.close(code=1008)
         return
@@ -74,15 +97,19 @@ async def vehicles(socket: WebSocket):
             batch = []
             for index, coords in enumerate(TRIPS):
                 kind = tuple(SPEEDS)[index % len(SPEEDS)]
-                record = track(coords, kind, now + index * 3)
-                record.update(id=index + 1, type=kind)
-                if revisions.get(index) != record["revision"]:
-                    revisions[index] = record["revision"]
+                position = track(coords, kind, now + index * 3)
+                if position is None:
+                    continue
+                record: dict[str, object] = {**position, "id": index + 1, "type": kind}
+                if revisions.get(index) != position["revision"]:
+                    revisions[index] = position["revision"]
                     record["coords"] = coords
                 batch.append(record)
             await socket.send_json(batch)
             try:
-                if (await asyncio.wait_for(socket.receive(), INTERVAL))["type"] == "websocket.disconnect":
+                if (await asyncio.wait_for(socket.receive(), INTERVAL))[
+                    "type"
+                ] == "websocket.disconnect":
                     break
             except asyncio.TimeoutError:
                 pass

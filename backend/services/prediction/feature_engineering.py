@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict
 
 
 @dataclass(frozen=True)
@@ -36,7 +35,7 @@ def build_demand_features(
     )
 
 
-def features_to_dict(features: DemandFeatures) -> Dict[str, int]:
+def features_to_dict(features: DemandFeatures) -> dict[str, int]:
     """Convert a feature row into a serializable mapping."""
     return {
         "hour": features.hour,
@@ -45,5 +44,3 @@ def features_to_dict(features: DemandFeatures) -> Dict[str, int]:
         "historical_count": features.historical_count,
         "is_weekend": features.is_weekend,
     }
-
-

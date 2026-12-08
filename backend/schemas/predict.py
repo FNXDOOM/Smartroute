@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import List
 
 from pydantic import BaseModel, ConfigDict
+
 
 class DemandPredictionResult(BaseModel):
     h3_index: str
@@ -16,6 +16,7 @@ class DemandPredictionResult(BaseModel):
 
     model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
+
 class DemandHeatmapCell(BaseModel):
     h3_index: str
     latitude: float
@@ -25,8 +26,8 @@ class DemandHeatmapCell(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+
 class DemandHeatmapResponse(BaseModel):
     status: str
     reference_time: datetime
-    cells: List[DemandHeatmapCell]
-
+    cells: list[DemandHeatmapCell]

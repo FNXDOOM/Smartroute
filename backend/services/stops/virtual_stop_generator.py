@@ -1,8 +1,12 @@
+import logging
+from importlib import import_module
+
 import numpy as np
-from typing import List, Tuple
+
+logger = logging.getLogger(__name__)
 
 
-def _extract_coords(point) -> Tuple[float, float]:
+def _extract_coords(point) -> tuple[float, float]:
     if hasattr(point, "pickup_lat") and hasattr(point, "pickup_lng"):
         return float(point.pickup_lat), float(point.pickup_lng)
     if hasattr(point, "lat") and hasattr(point, "lng"):
@@ -14,23 +18,26 @@ def _extract_coords(point) -> Tuple[float, float]:
     raise ValueError("Unsupported point format for virtual stop generation")
 
 
-def generate_virtual_stops(cluster_points: list, n_stops: int = 1) -> List[Tuple[float, float]]:
+def generate_virtual_stops(
+    cluster_points: list, n_stops: int = 1
+) -> list[tuple[float, float]]:
     """Pick virtual stops via K-Medoids or centroid."""
-    coords = np.array([
-        list(_extract_coords(p))
-        for p in cluster_points
-    ])
+    coords = np.array([list(_extract_coords(p)) for p in cluster_points])
 
     if len(coords) <= n_stops:
         return [(float(c[0]), float(c[1])) for c in coords]
 
     try:
-        from sklearn_extra.cluster import KMedoids
-        kmedoids = KMedoids(n_clusters=n_stops, metric="euclidean", random_state=42)
+        # Optional backend: published scikit-learn-extra wheels may not load with NumPy 2.
+        cluster = import_module("sklearn_extra.cluster")
+        kmedoids = cluster.KMedoids(
+            n_clusters=n_stops, metric="euclidean", random_state=42
+        )
         kmedoids.fit(coords)
         centers = coords[kmedoids.medoid_indices_]
         return [(float(c[0]), float(c[1])) for c in centers]
     except Exception:
         # Fallback: centroid
+        logger.debug("K-Medoids unavailable; using the centroid", exc_info=True)
         centroid = coords.mean(axis=0)
         return [(float(centroid[0]), float(centroid[1]))]

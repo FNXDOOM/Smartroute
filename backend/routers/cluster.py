@@ -1,4 +1,3 @@
-from typing import List, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -24,14 +23,14 @@ from services.clustering.hdbscan_clusterer import cluster_passengers, get_cluste
 from services.stops.road_snapper import build_road_graph, snap_to_road
 from services.stops.virtual_stop_generator import generate_virtual_stops
 from utils.auth_utils import get_current_driver_user
+from utils.carpool_status import CARPOOL_CLUSTERED, set_carpool_stage
 from utils.ride_scope import LIVE_MODE
 from utils.ride_states import RIDE_CLUSTERED, RIDE_PENDING
-from utils.carpool_status import CARPOOL_CLUSTERED, set_carpool_stage
 
 router = APIRouter()
 
 
-def _cluster_centroid(requests: List[RideRequest]) -> tuple[float, float]:
+def _cluster_centroid(requests: list[RideRequest]) -> tuple[float, float]:
     """Return the average coordinates for a cluster."""
     if not requests:
         return 0.0, 0.0
@@ -40,14 +39,17 @@ def _cluster_centroid(requests: List[RideRequest]) -> tuple[float, float]:
     return lat_sum / len(requests), lng_sum / len(requests)
 
 
-
-@router.post("/create", response_model=ClusterResultResponse, status_code=status.HTTP_201_CREATED)
-@router.post("/run", response_model=ClusterResultResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/create", response_model=ClusterResultResponse, status_code=status.HTTP_201_CREATED
+)
+@router.post(
+    "/run", response_model=ClusterResultResponse, status_code=status.HTTP_201_CREATED
+)
 def run_clustering(
     payload: ClusterTriggerRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_driver_user),
-    h3_index: Optional[str] = Query(None, description="Optional H3 index filter"),
+    h3_index: str | None = Query(None, description="Optional H3 index filter"),
 ):
     """Cluster unassigned ride requests and persist the result."""
 
@@ -87,28 +89,34 @@ def run_clustering(
 
     for request in requests:
         if not request.h3_index:
-            request.h3_index = get_h3_index(request.pickup_lat, request.pickup_lng, resolution=payload.resolution)
+            request.h3_index = get_h3_index(
+                request.pickup_lat, request.pickup_lng, resolution=payload.resolution
+            )
 
     buckets = partition_requests(requests, resolution=payload.resolution)
     next_cluster_id = (db.query(func.max(VirtualStop.cluster_id)).scalar() or 0) + 1
 
-    created_virtual_stops: List[VirtualStopResponse] = []
-    cluster_groups: List[ClusterGroup] = []
-    cluster_summary_payload: List[dict] = []
+    created_virtual_stops: list[VirtualStopResponse] = []
+    cluster_groups: list[ClusterGroup] = []
+    cluster_summary_payload: list[dict] = []
     noise_count = 0
 
     for bucket_h3_index, bucket_requests in buckets.items():
-        labels = cluster_passengers(bucket_requests, min_cluster_size=payload.min_cluster_size)
+        labels = cluster_passengers(
+            bucket_requests, min_cluster_size=payload.min_cluster_size
+        )
         noise_count += int((labels == -1).sum())
         grouped_requests = get_cluster_groups(bucket_requests, labels)
 
-        for _, members in grouped_requests.items():
+        for members in grouped_requests.values():
             centroid_lat, centroid_lng = _cluster_centroid(members)
             candidate_stops = generate_virtual_stops(members, n_stops=1)
             stop_lat, stop_lng = candidate_stops[0]
 
             road_graph = build_road_graph(centroid_lat, centroid_lng, dist=2500)
-            snapped_lat, snapped_lng, snapped_node_id = snap_to_road(road_graph, stop_lat, stop_lng)
+            snapped_lat, snapped_lng, snapped_node_id = snap_to_road(
+                road_graph, stop_lat, stop_lng
+            )
 
             virtual_stop = VirtualStop(
                 cluster_id=next_cluster_id,
@@ -122,7 +130,7 @@ def run_clustering(
             db.add(virtual_stop)
             db.flush()
 
-            ride_ids: List[int] = []
+            ride_ids: list[int] = []
             for request in members:
                 request.cluster_id = next_cluster_id
                 request.virtual_stop_id = virtual_stop.id
@@ -198,7 +206,9 @@ def list_cluster_runs(
         .limit(limit)
         .all()
     )
-    return ClusterHistoryResponse(status="ok", runs=[ClusterRunSummary.model_validate(run) for run in runs])
+    return ClusterHistoryResponse(
+        status="ok", runs=[ClusterRunSummary.model_validate(run) for run in runs]
+    )
 
 
 @router.get("/history/{run_id}", response_model=ClusterRunResponse)
@@ -209,11 +219,17 @@ def get_cluster_run(
 ):
     """Return one clustering run after applying access controls."""
 
-    cluster_run = db.query(ClusterRun).filter(
-        ClusterRun.id == run_id,
-        ClusterRun.mode == LIVE_MODE,
-    ).first()
+    cluster_run = (
+        db.query(ClusterRun)
+        .filter(
+            ClusterRun.id == run_id,
+            ClusterRun.mode == LIVE_MODE,
+        )
+        .first()
+    )
     if not cluster_run:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cluster run not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Cluster run not found"
+        )
 
     return ClusterRunResponse.model_validate(cluster_run)

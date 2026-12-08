@@ -1,7 +1,7 @@
+import logging
 import time
-from typing import Tuple
 
-from utils.geo import haversine_meters as _haversine_meters  # noqa: F401
+logger = logging.getLogger(__name__)
 
 # Overpass defaults (180 s timeout + rate-limit pauses) can stall a dispatch tick
 # for minutes; bound the fetch and retry failures instead of caching them forever.
@@ -10,17 +10,19 @@ _FAILURE_RETRY_SECONDS = 60
 _GRAPH_CACHE: dict = {}
 
 
-def snap_to_road(graph, lat: float, lng: float) -> Tuple[float, float, str]:
+def snap_to_road(graph, lat: float, lng: float) -> tuple[float, float, str]:
     """Snap point to nearest road node."""
     if graph is None:
         return lat, lng, "none"
 
     try:
         import osmnx as ox
+
         nearest_node = ox.distance.nearest_nodes(graph, X=lng, Y=lat)
         node_data = graph.nodes[nearest_node]
         return float(node_data["y"]), float(node_data["x"]), str(nearest_node)
     except Exception:
+        logger.debug("Could not snap point to the road graph", exc_info=True)
         return lat, lng, "none"
 
 
@@ -35,13 +37,17 @@ def _cached_road_graph(grid_lat: float, grid_lng: float, dist: int):
     graph = None
     try:
         import osmnx as ox
+
         for setting in ("timeout", "requests_timeout"):
             if hasattr(ox.settings, setting):
                 setattr(ox.settings, setting, _GRAPH_TIMEOUT_SECONDS)
         if hasattr(ox.settings, "overpass_rate_limit"):
             ox.settings.overpass_rate_limit = False
-        graph = ox.graph_from_point((grid_lat, grid_lng), dist=dist, network_type="drive")
+        graph = ox.graph_from_point(
+            (grid_lat, grid_lng), dist=dist, network_type="drive"
+        )
     except Exception:
+        logger.debug("Could not load the road graph", exc_info=True)
         graph = None
     if len(_GRAPH_CACHE) >= 16:
         _GRAPH_CACHE.pop(next(iter(_GRAPH_CACHE)))

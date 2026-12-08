@@ -1,9 +1,9 @@
 """Carpool run lifecycle: one owner for live-run statuses, the rider stage ladder, the roster, and completion."""
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby
-from typing import Callable, List, Optional, Sequence
 
 from sqlalchemy.orm import Session
 
@@ -15,20 +15,6 @@ from models.vehicle import Vehicle
 from models.virtual_stop import VirtualStop
 from services import route_plan_meta
 from services.notifications import create_notification, create_notifications_for_users
-from utils.geo import haversine_meters
-from utils.ride_states import (
-    LIVE_ROUTE_STATUSES,
-    RIDE_BOUND_STATUSES,
-    RIDE_ASSIGNED,
-    RIDE_CANCELLED,
-    RIDE_CLUSTERED,
-    RIDE_COMPLETED,
-    ROUTE_CANCELLED,
-    ROUTE_COMPLETED,
-    ROUTE_NEEDS_REOPTIMIZATION,
-    VEHICLE_ACTIVE,
-    VEHICLE_IDLE,
-)
 from utils.carpool_status import (
     CARPOOL_ASSIGNED,
     CARPOOL_BOARDED,
@@ -45,16 +31,35 @@ from utils.carpool_status import (
     set_carpool_stage,
     stage_at_least,
 )
+from utils.geo import haversine_meters
 from utils.ride_scope import LIVE_MODE
+from utils.ride_states import (
+    LIVE_ROUTE_STATUSES,
+    RIDE_ASSIGNED,
+    RIDE_BOUND_STATUSES,
+    RIDE_CANCELLED,
+    RIDE_CLUSTERED,
+    RIDE_COMPLETED,
+    ROUTE_CANCELLED,
+    ROUTE_COMPLETED,
+    ROUTE_NEEDS_REOPTIMIZATION,
+    VEHICLE_ACTIVE,
+    VEHICLE_IDLE,
+)
 
 # Single source for refusal code -> HTTP status; routers read ``status_code`` below instead of re-declaring it.
-HTTP_STATUS_FOR_CODE = {"not_found": 404, "forbidden": 403, "conflict": 409, "invalid": 400}
+HTTP_STATUS_FOR_CODE = {
+    "not_found": 404,
+    "forbidden": 403,
+    "conflict": 409,
+    "invalid": 400,
+}
 
 
 class CarpoolRefused(Exception):
     """A lifecycle intent was refused. ``code`` is domain-level, not HTTP."""
 
-    def __init__(self, code: str, detail: str, *, ride_id: Optional[int] = None) -> None:
+    def __init__(self, code: str, detail: str, *, ride_id: int | None = None) -> None:
         self.code = code
         self.detail = detail
         self.ride_id = ride_id
@@ -75,17 +80,32 @@ class _Hop:
 
 
 _RIDER_HOPS = {
-    "announce": _Hop(CARPOOL_DRIVER_ARRIVING, CARPOOL_ASSIGNED, "Passenger is not awaiting pickup"),
-    "arrive": _Hop(CARPOOL_PICKUP_READY, CARPOOL_DRIVER_ARRIVING, "Passenger is not being picked up right now"),
-    "ready": _Hop(CARPOOL_PASSENGER_CONFIRMED, CARPOOL_DRIVER_ARRIVING, "This ride is not waiting at a carpool pickup stop"),
-    "board": _Hop(CARPOOL_BOARDED, CARPOOL_PASSENGER_CONFIRMED, "Passenger has not confirmed arrival"),
+    "announce": _Hop(
+        CARPOOL_DRIVER_ARRIVING, CARPOOL_ASSIGNED, "Passenger is not awaiting pickup"
+    ),
+    "arrive": _Hop(
+        CARPOOL_PICKUP_READY,
+        CARPOOL_DRIVER_ARRIVING,
+        "Passenger is not being picked up right now",
+    ),
+    "ready": _Hop(
+        CARPOOL_PASSENGER_CONFIRMED,
+        CARPOOL_DRIVER_ARRIVING,
+        "This ride is not waiting at a carpool pickup stop",
+    ),
+    "board": _Hop(
+        CARPOOL_BOARDED,
+        CARPOOL_PASSENGER_CONFIRMED,
+        "Passenger has not confirmed arrival",
+    ),
     "dropoff": _Hop(CARPOOL_DROPPED_OFF, CARPOOL_BOARDED, "Passenger is not onboard"),
 }
 
 
 # -- roster ------------------------------------------------------------------
 
-def route_rides(db: Session, route_plan: RoutePlan) -> List[RideRequest]:
+
+def route_rides(db: Session, route_plan: RoutePlan) -> list[RideRequest]:
     """Non-cancelled rides on the route; a stale cancelled id must never be advanced or counted."""
     ride_ids = {
         passenger_id
@@ -102,12 +122,14 @@ def route_rides(db: Session, route_plan: RoutePlan) -> List[RideRequest]:
     )
 
 
-def riders_not_dropped_off(rides: List[RideRequest]) -> List[RideRequest]:
+def riders_not_dropped_off(rides: list[RideRequest]) -> list[RideRequest]:
     """Riders still owed a drop-off; takes route_rides output, so cancelled riders are already out."""
     return [ride for ride in rides if ride.status != RIDE_COMPLETED]
 
 
-def pickup_waypoint_serving_ride(db: Session, ride: RideRequest) -> Optional[RouteWaypointRecord]:
+def pickup_waypoint_serving_ride(
+    db: Session, ride: RideRequest
+) -> RouteWaypointRecord | None:
     """The rider's pickup on the vehicle's current reservation, not a historical plan."""
     if not ride.virtual_stop_id:
         return None
@@ -125,12 +147,16 @@ def pickup_waypoint_serving_ride(db: Session, ride: RideRequest) -> Optional[Rou
         .all()
     )
     return next(
-        (waypoint for waypoint in candidates if ride.id in (waypoint.passenger_ids or [])),
+        (
+            waypoint
+            for waypoint in candidates
+            if ride.id in (waypoint.passenger_ids or [])
+        ),
         None,
     )
 
 
-def route_plan_serving_ride(db: Session, ride: RideRequest) -> Optional[RoutePlan]:
+def route_plan_serving_ride(db: Session, ride: RideRequest) -> RoutePlan | None:
     match = pickup_waypoint_serving_ride(db, ride)
     return db.get(RoutePlan, match.route_plan_id) if match else None
 
@@ -139,20 +165,26 @@ def run_is_open_to_riders(route_plan: RoutePlan) -> bool:
     """New riders join only before driver acceptance; after that the itinerary is fixed, not silently rewritten."""
     if route_plan_meta.is_driver_accepted(route_plan):
         return False
-    return route_plan_meta.run_status(route_plan) not in {route_plan_meta.ACCEPTED, route_plan_meta.COMPLETED}
+    return route_plan_meta.run_status(route_plan) not in {
+        route_plan_meta.ACCEPTED,
+        route_plan_meta.COMPLETED,
+    }
 
 
 # -- completion --------------------------------------------------------------
 
+
 def close_carpool_run(
     db: Session,
     route_plan: RoutePlan,
-    rides: List[RideRequest],
+    rides: list[RideRequest],
     *,
     notify: bool = True,
 ) -> None:
     """Close run, riders, vehicle. rides must already be fully dropped off; notify=False keeps read paths side-effect free."""
-    route_plan_meta.mark_run_completed(route_plan, datetime.now(timezone.utc).isoformat())
+    route_plan_meta.mark_run_completed(
+        route_plan, datetime.now(timezone.utc).isoformat()
+    )
     route_plan.status = ROUTE_COMPLETED
 
     for ride in rides:
@@ -178,9 +210,14 @@ def close_carpool_run(
         )
 
 
-def settle_carpool_run(db: Session, route_plan: RoutePlan, *, notify: bool = True) -> bool:
+def settle_carpool_run(
+    db: Session, route_plan: RoutePlan, *, notify: bool = True
+) -> bool:
     """Close a fully dropped-off run, if it is time. Idempotent, so listing endpoints may call it."""
-    if not route_plan_meta.is_carpool(route_plan) or route_plan.status == ROUTE_COMPLETED:
+    if (
+        not route_plan_meta.is_carpool(route_plan)
+        or route_plan.status == ROUTE_COMPLETED
+    ):
         return False
     rides = route_rides(db, route_plan)
     if not rides or riders_not_dropped_off(rides):
@@ -218,7 +255,11 @@ def reconcile_reoptimization_run(db: Session, route_plan: RoutePlan) -> bool:
             if ride.is_shared:
                 stage = ride.carpool_status
                 set_carpool_stage(
-                    ride, stage if stage_at_least(stage, CARPOOL_DRIVER_ACCEPTED) else CARPOOL_DRIVER_ACCEPTED
+                    ride,
+                    stage
+                    if stage is not None
+                    and stage_at_least(stage, CARPOOL_DRIVER_ACCEPTED)
+                    else CARPOOL_DRIVER_ACCEPTED,
                 )
             else:
                 ride.status = RIDE_ASSIGNED
@@ -228,6 +269,7 @@ def reconcile_reoptimization_run(db: Session, route_plan: RoutePlan) -> bool:
 
 # -- membership --------------------------------------------------------------
 
+
 def detach_ride(db: Session, ride: RideRequest) -> None:
     """Remove a rider, preserving accepted co-passengers' lifecycle progress."""
     if not ride.virtual_stop_id:
@@ -235,12 +277,20 @@ def detach_ride(db: Session, ride: RideRequest) -> None:
         return
 
     stop = db.query(VirtualStop).filter(VirtualStop.id == ride.virtual_stop_id).first()
-    pickup_waypoints = db.query(RouteWaypointRecord).filter(
-        RouteWaypointRecord.stop_id == ride.virtual_stop_id,
-    ).all()
+    pickup_waypoints = (
+        db.query(RouteWaypointRecord)
+        .filter(
+            RouteWaypointRecord.stop_id == ride.virtual_stop_id,
+        )
+        .all()
+    )
     route_plans = {}
     for pickup_waypoint in pickup_waypoints:
-        route_plan = db.query(RoutePlan).filter(RoutePlan.id == pickup_waypoint.route_plan_id).first()
+        route_plan = (
+            db.query(RoutePlan)
+            .filter(RoutePlan.id == pickup_waypoint.route_plan_id)
+            .first()
+        )
         if not route_plan or route_plan.status not in LIVE_ROUTE_STATUSES:
             continue
         route_plans[route_plan.id] = route_plan
@@ -267,7 +317,9 @@ def detach_ride(db: Session, ride: RideRequest) -> None:
             remaining=bool(remaining),
             dropoff_request_ids=[
                 passenger_id
-                for passenger_id in route_plan_meta.assigned_dropoff_request_ids(route_plan)
+                for passenger_id in route_plan_meta.assigned_dropoff_request_ids(
+                    route_plan
+                )
                 if passenger_id != ride.id
             ],
         )
@@ -286,7 +338,9 @@ def detach_ride(db: Session, ride: RideRequest) -> None:
                 )
         else:
             route_plan.status = ROUTE_CANCELLED
-            vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+            vehicle = (
+                db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+            )
             if vehicle and vehicle.assigned_route_id == route_plan.route_id:
                 vehicle.status = VEHICLE_IDLE
                 vehicle.assigned_route_id = None
@@ -303,7 +357,8 @@ def cancel_ride(db: Session, ride: RideRequest) -> None:
 
 # -- the run -----------------------------------------------------------------
 
-def _stage_of(ride: RideRequest) -> Optional[str]:
+
+def _stage_of(ride: RideRequest) -> str | None:
     """The fine stage, derived from the coarse status for pre-ladder rows."""
     if ride.carpool_status:
         return ride.carpool_status
@@ -331,18 +386,31 @@ class CarpoolRun:
     ) -> "CarpoolRun":
         if actor is None or actor.role not in {"admin", "driver"}:
             raise CarpoolRefused("forbidden", "Driver access required")
-        route_plan = db.query(RoutePlan).filter(
-            RoutePlan.route_id == route_id,
-            RoutePlan.mode == LIVE_MODE,
-            RoutePlan.status.in_(statuses),
-        ).first()
-        if not route_plan or (require_carpool and not route_plan_meta.is_carpool(route_plan)):
+        route_plan = (
+            db.query(RoutePlan)
+            .filter(
+                RoutePlan.route_id == route_id,
+                RoutePlan.mode == LIVE_MODE,
+                RoutePlan.status.in_(statuses),
+            )
+            .first()
+        )
+        if not route_plan or (
+            require_carpool and not route_plan_meta.is_carpool(route_plan)
+        ):
             raise CarpoolRefused("not_found", "Carpool route not found")
         vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
-        if not vehicle or (actor.role == "driver" and vehicle.driver_user_id != actor.id):
+        if not vehicle or (
+            actor.role == "driver" and vehicle.driver_user_id != actor.id
+        ):
             raise CarpoolRefused("not_found", "Carpool route not found")
-        if route_plan.status in LIVE_ROUTE_STATUSES and vehicle.assigned_route_id != route_plan.route_id:
-            raise CarpoolRefused("conflict", "This route is no longer assigned to its vehicle")
+        if (
+            route_plan.status in LIVE_ROUTE_STATUSES
+            and vehicle.assigned_route_id != route_plan.route_id
+        ):
+            raise CarpoolRefused(
+                "conflict", "This route is no longer assigned to its vehicle"
+            )
         if require_accepted and not route_plan_meta.is_driver_accepted(route_plan):
             raise CarpoolRefused("conflict", "Accept the carpool run first")
         return cls(db, route_plan, actor)
@@ -365,7 +433,9 @@ class CarpoolRun:
         route_plan = route_plan_serving_ride(db, ride)
         if not route_plan or not route_plan_meta.is_carpool(route_plan):
             raise CarpoolRefused(
-                "not_found", "This ride is not waiting at a carpool pickup stop", ride_id=ride.id
+                "not_found",
+                "This ride is not waiting at a carpool pickup stop",
+                ride_id=ride.id,
             )
         return cls(db, route_plan, actor)
 
@@ -381,7 +451,9 @@ class CarpoolRun:
             require_carpool=False,
         )
         route_plan = run.route_plan
-        route_plan_meta.mark_driver_accepted(route_plan, datetime.now(timezone.utc).isoformat())
+        route_plan_meta.mark_driver_accepted(
+            route_plan, datetime.now(timezone.utc).isoformat()
+        )
 
         vehicle = db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
         if vehicle:
@@ -408,22 +480,35 @@ class CarpoolRun:
                 )
         return route_plan
 
-    def roster(self) -> List[RideRequest]:
+    def roster(self) -> list[RideRequest]:
         return route_rides(self._db, self.route_plan)
 
     def _rider(self, ride_id: int) -> RideRequest:
-        ride = self._db.query(RideRequest).filter(
-            RideRequest.id == ride_id, RideRequest.is_shared.is_(True)
-        ).first()
+        ride = (
+            self._db.query(RideRequest)
+            .filter(RideRequest.id == ride_id, RideRequest.is_shared.is_(True))
+            .first()
+        )
         if not ride:
-            raise CarpoolRefused("not_found", "Carpool passenger not found", ride_id=ride_id)
-        if not any(ride.id in (waypoint.passenger_ids or []) for waypoint in self.route_plan.waypoints):
-            raise CarpoolRefused("not_found", "Passenger is not on this route", ride_id=ride_id)
+            raise CarpoolRefused(
+                "not_found", "Carpool passenger not found", ride_id=ride_id
+            )
+        if not any(
+            ride.id in (waypoint.passenger_ids or [])
+            for waypoint in self.route_plan.waypoints
+        ):
+            raise CarpoolRefused(
+                "not_found", "Passenger is not on this route", ride_id=ride_id
+            )
         if ride.status == RIDE_CANCELLED:
-            raise CarpoolRefused("invalid", "This rider cancelled their carpool request", ride_id=ride_id)
+            raise CarpoolRefused(
+                "invalid", "This rider cancelled their carpool request", ride_id=ride_id
+            )
         return ride
 
-    def _hop(self, name: str, ride: RideRequest, emit: Callable[[RideRequest], None]) -> RideRequest:
+    def _hop(
+        self, name: str, ride: RideRequest, emit: Callable[[RideRequest], None]
+    ) -> RideRequest:
         """Apply one monotonic hop, or refuse it. Never moves a rider backwards."""
         hop = _RIDER_HOPS[name]
         current = _stage_of(ride)
@@ -443,14 +528,20 @@ class CarpoolRun:
         def emit(ride: RideRequest) -> None:
             pickup = next(
                 (
-                    waypoint for waypoint in route_plan.waypoints
-                    if waypoint.waypoint_type == "pickup" and ride.id in (waypoint.passenger_ids or [])
+                    waypoint
+                    for waypoint in route_plan.waypoints
+                    if waypoint.waypoint_type == "pickup"
+                    and ride.id in (waypoint.passenger_ids or [])
                 ),
                 None,
             )
-            moved = pickup is not None and haversine_meters(
-                ride.pickup_lat, ride.pickup_lng, pickup.lat, pickup.lng
-            ) > 1
+            moved = (
+                pickup is not None
+                and haversine_meters(
+                    ride.pickup_lat, ride.pickup_lng, pickup.lat, pickup.lng
+                )
+                > 1
+            )
             create_notification(
                 self._db,
                 user_id=ride.user_id,
@@ -458,8 +549,8 @@ class CarpoolRun:
                 title="Your driver is on the way",
                 message=(
                     "Go to the pickup point shown on your map. Tap “I’m at the pickup point” when you get there."
-                    if moved else
-                    "Be ready at the pickup point you chose. Tap “I’m at the pickup point” when you’re there."
+                    if moved
+                    else "Be ready at the pickup point you chose. Tap “I’m at the pickup point” when you’re there."
                 ),
                 related_entity_type="ride_request",
                 related_entity_id=ride.id,
@@ -495,11 +586,17 @@ class CarpoolRun:
         """The passenger confirms they reached the assigned pickup stop."""
         ride = self._rider(ride_id)
         if ride.user_id != self._actor.id and self._actor.role != "admin":
-            raise CarpoolRefused("forbidden", "Not authorized to update this ride", ride_id=ride.id)
+            raise CarpoolRefused(
+                "forbidden", "Not authorized to update this ride", ride_id=ride.id
+            )
         route_plan = self.route_plan
 
         def emit(ride: RideRequest) -> None:
-            vehicle = self._db.query(Vehicle).filter(Vehicle.id == route_plan.vehicle_id).first()
+            vehicle = (
+                self._db.query(Vehicle)
+                .filter(Vehicle.id == route_plan.vehicle_id)
+                .first()
+            )
             if vehicle and vehicle.driver_user_id:
                 create_notification(
                     self._db,
@@ -530,7 +627,9 @@ class CarpoolRun:
                 related_entity_id=ride.id,
                 metadata={"route_id": route_plan.route_id},
             )
-            other_user_ids = {other.user_id for other in self.roster() if other.id != ride.id}
+            other_user_ids = {
+                other.user_id for other in self.roster() if other.id != ride.id
+            }
             if other_user_ids:
                 create_notifications_for_users(
                     self._db,
@@ -564,12 +663,16 @@ class CarpoolRun:
 
         return self._hop("dropoff", ride, emit)
 
-    def depart(self) -> List[RideRequest]:
+    def depart(self) -> list[RideRequest]:
         """Leave once riders at the current pickup visit have finished boarding."""
         roster = {ride.id: ride for ride in self.roster()}
-        boarded = [ride for ride in roster.values() if _stage_of(ride) == CARPOOL_BOARDED]
+        boarded = [
+            ride for ride in roster.values() if _stage_of(ride) == CARPOOL_BOARDED
+        ]
         if not boarded:
-            raise CarpoolRefused("conflict", "No passenger has boarded at a pickup stop yet")
+            raise CarpoolRefused(
+                "conflict", "No passenger has boarded at a pickup stop yet"
+            )
 
         # The planner can store a separate waypoint per rider at the same curb.
         for location, waypoints in groupby(
@@ -584,8 +687,13 @@ class CarpoolRun:
                 for ride_id in (waypoint.passenger_ids or [])
                 if ride_id in roster
             }
-            if CARPOOL_BOARDED in stages and any(not stage_at_least(stage, CARPOOL_BOARDED) for stage in stages):
-                raise CarpoolRefused("conflict", "Finish boarding the other riders at this same pickup before leaving")
+            if CARPOOL_BOARDED in stages and any(
+                not stage_at_least(stage, CARPOOL_BOARDED) for stage in stages
+            ):
+                raise CarpoolRefused(
+                    "conflict",
+                    "Finish boarding the other riders at this same pickup before leaving",
+                )
 
         route_plan = self.route_plan
         for ride in boarded:
@@ -616,10 +724,14 @@ class CarpoolRun:
                 + " still need to be dropped off before the run can be completed",
             )
         # Atomic claim via the conditional UPDATE, not a status check: two racers that both read "not completed" would each notify every rider.
-        claimed = self._db.query(RoutePlan).filter(
-            RoutePlan.id == self.route_plan.id,
-            RoutePlan.status != ROUTE_COMPLETED,
-        ).update({RoutePlan.status: ROUTE_COMPLETED}, synchronize_session=False)
+        claimed = (
+            self._db.query(RoutePlan)
+            .filter(
+                RoutePlan.id == self.route_plan.id,
+                RoutePlan.status != ROUTE_COMPLETED,
+            )
+            .update({RoutePlan.status: ROUTE_COMPLETED}, synchronize_session=False)
+        )
         if not claimed:
             return False
         close_carpool_run(self._db, self.route_plan, rides)

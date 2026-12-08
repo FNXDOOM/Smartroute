@@ -4,21 +4,23 @@ import random
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from config import APP_ENV, SEED_ADMIN_PASSWORD, SEED_DEMO_PASSWORD
 from database import SessionLocal, create_db_tables, engine
-from utils.auth_utils import hash_password
+from models.cluster_run import ClusterRun
+from models.demand_snapshot import DemandSnapshot
+from models.job_run import JobRun
+from models.notification import Notification
+from models.ride_request import RideRequest
+from models.tracking_event import TrackingEvent
 from models.user import User
 from models.vehicle import Vehicle
-from models.ride_request import RideRequest
-from models.virtual_stop import VirtualStop
-from models.cluster_run import ClusterRun
-from models.notification import Notification
-from models.tracking_event import TrackingEvent
-from models.job_run import JobRun
-from models.demand_snapshot import DemandSnapshot
 from models.vehicle_rebalance_suggestion import VehicleRebalanceSuggestion
+from models.virtual_stop import VirtualStop
+from utils.auth_utils import hash_password
 
 random.seed(42)
 
@@ -47,16 +49,22 @@ BENGALURU_LOCATIONS = [
 ]
 
 RIDE_OPTIONS = [
-    ("swift-x",    "SwiftX",    "₹12–15"),
-    ("swift-xl",   "SwiftXL",   "₹18–22"),
-    ("swift-lux",  "Lux Black", "₹32–40"),
-    ("swift-moto", "Moto",      "₹6–9"),
+    ("swift-x", "SwiftX", "₹12–15"),
+    ("swift-xl", "SwiftXL", "₹18–22"),
+    ("swift-lux", "Lux Black", "₹32–40"),
+    ("swift-moto", "Moto", "₹6–9"),
 ]
 
 VEHICLE_PLATES = [
-    ("KA01AB1234", 4), ("KA02CD5678", 4), ("KA03EF9012", 6),
-    ("KA04GH3456", 4), ("KA05IJ7890", 4), ("KA06KL2345", 6),
-    ("KA07MN6789", 4), ("KA08OP0123", 4), ("KA09QR4567", 6),
+    ("KA01AB1234", 4),
+    ("KA02CD5678", 4),
+    ("KA03EF9012", 6),
+    ("KA04GH3456", 4),
+    ("KA05IJ7890", 4),
+    ("KA06KL2345", 6),
+    ("KA07MN6789", 4),
+    ("KA08OP0123", 4),
+    ("KA09QR4567", 6),
     ("KA10ST8901", 4),
 ]
 
@@ -72,25 +80,27 @@ def jitter(lat: float, lng: float, radius: float = 0.02):
 
 def past(days: int = 0, hours: int = 0, minutes: int = 0) -> datetime:
     """Return a UTC timestamp a given number of minutes in the past."""
-    return datetime.now(timezone.utc) - timedelta(days=days, hours=hours, minutes=minutes)
+    return datetime.now(timezone.utc) - timedelta(
+        days=days, hours=hours, minutes=minutes
+    )
 
 
 def fake_h3(lat: float, lng: float) -> str:
     """Fake H3 index for demo."""
-    return f"8928308{abs(int(lat*100)):04d}{abs(int(lng*100)):04d}ff"
+    return f"8928308{abs(int(lat * 100)):04d}{abs(int(lng * 100)):04d}ff"
 
 
 # Seed funcs
 def seed_users(db: Session) -> list[User]:
     demo = [
-        ("Arjun Sharma",   "arjun.sharma@demo.com",   "+91-98765-43210", "passenger"),
-        ("Priya Nair",     "priya.nair@demo.com",     "+91-87654-32109", "passenger"),
-        ("Karan Mehta",    "karan.mehta@demo.com",    "+91-76543-21098", "passenger"),
-        ("Divya Reddy",    "divya.reddy@demo.com",    "+91-65432-10987", "passenger"),
-        ("Rohit Kumar",    "rohit.kumar@demo.com",    "+91-54321-09876", "passenger"),
-        ("Suresh Driver",  "suresh.driver@demo.com",  "+91-99887-76655", "driver"),
-        ("Anil Driver",    "anil.driver@demo.com",    "+91-88776-65544", "driver"),
-        ("Admin User",     "admin@smartroute.ai",     "+91-77665-54433", "admin"),
+        ("Arjun Sharma", "arjun.sharma@demo.com", "+91-98765-43210", "passenger"),
+        ("Priya Nair", "priya.nair@demo.com", "+91-87654-32109", "passenger"),
+        ("Karan Mehta", "karan.mehta@demo.com", "+91-76543-21098", "passenger"),
+        ("Divya Reddy", "divya.reddy@demo.com", "+91-65432-10987", "passenger"),
+        ("Rohit Kumar", "rohit.kumar@demo.com", "+91-54321-09876", "passenger"),
+        ("Suresh Driver", "suresh.driver@demo.com", "+91-99887-76655", "driver"),
+        ("Anil Driver", "anil.driver@demo.com", "+91-88776-65544", "driver"),
+        ("Admin User", "admin@smartroute.ai", "+91-77665-54433", "admin"),
     ]
     users = []
     admin_password = SEED_ADMIN_PASSWORD
@@ -116,12 +126,17 @@ def seed_users(db: Session) -> list[User]:
                 )
             else:
                 # Development-only default demo credential.
-                print("  ! using default dev admin password (set SEED_ADMIN_PASSWORD to override)")
+                print(
+                    "  ! using default dev admin password (set SEED_ADMIN_PASSWORD to override)"
+                )
                 password = "password123"
         else:
             password = SEED_DEMO_PASSWORD or "password123"
         u = User(
-            name=name, email=email, phone=phone, role=role,
+            name=name,
+            email=email,
+            phone=phone,
+            role=role,
             password_hash=hash_password(password),
         )
         db.add(u)
@@ -133,7 +148,18 @@ def seed_users(db: Session) -> list[User]:
 
 def seed_vehicles(db: Session) -> list[Vehicle]:
     vehicles = []
-    statuses = ["idle", "idle", "idle", "active", "active", "idle", "en_route", "idle", "idle", "idle"]
+    statuses = [
+        "idle",
+        "idle",
+        "idle",
+        "active",
+        "active",
+        "idle",
+        "en_route",
+        "idle",
+        "idle",
+        "idle",
+    ]
     for i, (plate, cap) in enumerate(VEHICLE_PLATES):
         existing = db.query(Vehicle).filter(Vehicle.license_plate == plate).first()
         if existing:
@@ -142,8 +168,11 @@ def seed_vehicles(db: Session) -> list[Vehicle]:
         base_loc = BENGALURU_LOCATIONS[i % len(BENGALURU_LOCATIONS)]
         lat, lng = jitter(base_loc[0], base_loc[1], 0.03)
         v = Vehicle(
-            license_plate=plate, capacity=cap,
-            status=statuses[i], lat=round(lat, 6), lng=round(lng, 6),
+            license_plate=plate,
+            capacity=cap,
+            status=statuses[i],
+            lat=round(lat, 6),
+            lng=round(lng, 6),
         )
         db.add(v)
         vehicles.append(v)
@@ -155,10 +184,12 @@ def seed_vehicles(db: Session) -> list[Vehicle]:
 def seed_rides(db: Session, users: list[User], n: int = 60) -> list[RideRequest]:
     passengers = [u for u in users if u.role == "passenger"]
     rides = []
-    for i in range(n):
+    for _ in range(n):
         user = random.choice(passengers)
         pickup = random.choice(BENGALURU_LOCATIONS)
-        dest   = random.choice([l for l in BENGALURU_LOCATIONS if l != pickup])
+        dest = random.choice(
+            [location for location in BENGALURU_LOCATIONS if location != pickup]
+        )
         plat, plng = jitter(pickup[0], pickup[1], 0.005)
         dlat, dlng = jitter(dest[0], dest[1], 0.005)
         status = random.choices(STATUSES, STATUS_WEIGHTS)[0]
@@ -167,13 +198,20 @@ def seed_rides(db: Session, users: list[User], n: int = 60) -> list[RideRequest]
         hours_ago = random.randint(0, 23)
         r = RideRequest(
             user_id=user.id,
-            pickup_lat=round(plat, 6), pickup_lng=round(plng, 6),
-            dest_lat=round(dlat, 6),   dest_lng=round(dlng, 6),
-            pickup_label=pickup[2],    destination_label=dest[2],
+            pickup_lat=round(plat, 6),
+            pickup_lng=round(plng, 6),
+            dest_lat=round(dlat, 6),
+            dest_lng=round(dlng, 6),
+            pickup_label=pickup[2],
+            destination_label=dest[2],
             status=status,
             h3_index=fake_h3(plat, plng),
-            ride_option_id=opt[0], ride_option_name=opt[1], ride_option_price=opt[2],
-            request_time=past(days=days_ago, hours=hours_ago, minutes=random.randint(0, 59)),
+            ride_option_id=opt[0],
+            ride_option_name=opt[1],
+            ride_option_price=opt[2],
+            request_time=past(
+                days=days_ago, hours=hours_ago, minutes=random.randint(0, 59)
+            ),
         )
         db.add(r)
         rides.append(r)
@@ -192,7 +230,7 @@ def seed_virtual_stops(db: Session, rides: list[RideRequest]) -> list[VirtualSto
     idx = 0
     while idx < len(pending):
         batch_size = random.randint(2, 4)
-        batch = pending[idx:idx+batch_size]
+        batch = pending[idx : idx + batch_size]
         idx += batch_size
         if not batch:
             break
@@ -201,7 +239,8 @@ def seed_virtual_stops(db: Session, rides: list[RideRequest]) -> list[VirtualSto
         stop = VirtualStop(
             cluster_id=cluster_id,
             h3_index=fake_h3(avg_lat, avg_lng),
-            lat=round(avg_lat, 6), lng=round(avg_lng, 6),
+            lat=round(avg_lat, 6),
+            lng=round(avg_lng, 6),
             passenger_count=len(batch),
         )
         db.add(stop)
@@ -215,7 +254,9 @@ def seed_virtual_stops(db: Session, rides: list[RideRequest]) -> list[VirtualSto
     return stops
 
 
-def seed_cluster_runs(db: Session, admin: User, rides: list[RideRequest]) -> list[ClusterRun]:
+def seed_cluster_runs(
+    db: Session, admin: User, rides: list[RideRequest]
+) -> list[ClusterRun]:
     runs = []
     for i in range(5):
         n_rides = random.randint(8, 20)
@@ -226,8 +267,12 @@ def seed_cluster_runs(db: Session, admin: User, rides: list[RideRequest]) -> lis
                 "h3_index": fake_h3(12.95 + j * 0.01, 77.60 + j * 0.01),
                 "passenger_count": random.randint(2, 5),
                 "virtual_stop_id": j + 1,
-                "virtual_stop_lat": round(12.95 + j * 0.01 + random.uniform(-0.002, 0.002), 6),
-                "virtual_stop_lng": round(77.60 + j * 0.01 + random.uniform(-0.002, 0.002), 6),
+                "virtual_stop_lat": round(
+                    12.95 + j * 0.01 + random.uniform(-0.002, 0.002), 6
+                ),
+                "virtual_stop_lng": round(
+                    77.60 + j * 0.01 + random.uniform(-0.002, 0.002), 6
+                ),
                 "ride_request_ids": list(range(j * 3 + 1, j * 3 + 4)),
             }
             for j in range(n_clusters)
@@ -254,33 +299,65 @@ def seed_cluster_runs(db: Session, admin: User, rides: list[RideRequest]) -> lis
 def seed_tracking_events(db: Session, vehicles: list[Vehicle]) -> None:
     events = []
     for v in vehicles:
-        if not v.lat:
+        if not v.lat or v.lng is None:
             continue
-        for j in range(random.randint(3, 8)):
+        for _ in range(random.randint(3, 8)):
             lat, lng = jitter(v.lat, v.lng, 0.008)
-            events.append(TrackingEvent(
-                vehicle_id=v.id,
-                event_type=random.choice(["vehicle_location_update", "vehicle_arrived", "vehicle_departed"]),
-                status=v.status,
-                lat=round(lat, 6), lng=round(lng, 6),
-                payload={"speed_kmh": random.randint(10, 60), "heading": random.randint(0, 359)},
-                created_at=past(hours=random.randint(0, 48), minutes=random.randint(0, 59)),
-            ))
+            events.append(
+                TrackingEvent(
+                    vehicle_id=v.id,
+                    event_type=random.choice(
+                        [
+                            "vehicle_location_update",
+                            "vehicle_arrived",
+                            "vehicle_departed",
+                        ]
+                    ),
+                    status=v.status,
+                    lat=round(lat, 6),
+                    lng=round(lng, 6),
+                    payload={
+                        "speed_kmh": random.randint(10, 60),
+                        "heading": random.randint(0, 359),
+                    },
+                    created_at=past(
+                        hours=random.randint(0, 48), minutes=random.randint(0, 59)
+                    ),
+                )
+            )
     for e in events:
         db.add(e)
     print(f"  ✓ {len(events)} tracking events")
 
 
-def seed_notifications(db: Session, users: list[User], rides: list[RideRequest]) -> None:
+def seed_notifications(
+    db: Session, users: list[User], rides: list[RideRequest]
+) -> None:
     types = [
-        ("ride_requested",      "Ride request received",     "Your ride request has been received and is pending dispatch."),
-        ("ride_status_updated", "Ride status updated",       "Your ride has been assigned to a vehicle."),
-        ("route_assigned",      "Route assigned",            "Your shared route has been optimised and a vehicle is on the way."),
-        ("system",              "Welcome to SmartRoute AI",  "Your account is set up. Book your first ride!"),
+        (
+            "ride_requested",
+            "Ride request received",
+            "Your ride request has been received and is pending dispatch.",
+        ),
+        (
+            "ride_status_updated",
+            "Ride status updated",
+            "Your ride has been assigned to a vehicle.",
+        ),
+        (
+            "route_assigned",
+            "Route assigned",
+            "Your shared route has been optimised and a vehicle is on the way.",
+        ),
+        (
+            "system",
+            "Welcome to SmartRoute AI",
+            "Your account is set up. Book your first ride!",
+        ),
     ]
     count = 0
     for user in users:
-        for i, (ntype, title, msg) in enumerate(types[:random.randint(1, len(types))]):
+        for ntype, title, msg in types[: random.randint(1, len(types))]:
             n = Notification(
                 user_id=user.id,
                 notification_type=ntype,
@@ -297,9 +374,9 @@ def seed_notifications(db: Session, users: list[User], rides: list[RideRequest])
 def seed_job_runs(db: Session, admin: User) -> list[JobRun]:
     jobs = []
     job_types = [
-        ("cluster_job",  "clustering"),
-        ("demand_job",   "demand"),
-        ("rebalance_job","rebalance"),
+        ("cluster_job", "clustering"),
+        ("demand_job", "demand"),
+        ("rebalance_job", "rebalance"),
     ]
     for i in range(12):
         jname, jtype = random.choice(job_types)
@@ -307,7 +384,9 @@ def seed_job_runs(db: Session, admin: User) -> list[JobRun]:
         finished = started + timedelta(seconds=random.randint(2, 30))
         j = JobRun(
             job_name=jname,
-            status=random.choices(["completed", "completed", "completed", "failed"], [0.7, 0.1, 0.1, 0.1])[0],
+            status=random.choices(
+                ["completed", "completed", "completed", "failed"], [0.7, 0.1, 0.1, 0.1]
+            )[0],
             triggered_by_user_id=admin.id if random.random() > 0.5 else None,
             is_scheduled=random.choice([True, False]),
             summary={"processed": random.randint(5, 40), "type": jtype},
@@ -329,7 +408,8 @@ def seed_demand_snapshots(db: Session, job_runs: list[JobRun]) -> None:
             snap = DemandSnapshot(
                 job_run_id=job.id,
                 h3_index=fake_h3(lat, lng),
-                lat=round(lat, 6), lng=round(lng, 6),
+                lat=round(lat, 6),
+                lng=round(lng, 6),
                 lookback_days=30,
                 historical_request_count=random.randint(1, 25),
                 predicted_demand=round(random.uniform(1.0, 20.0), 2),
@@ -341,7 +421,9 @@ def seed_demand_snapshots(db: Session, job_runs: list[JobRun]) -> None:
     print(f"  ✓ {count} demand snapshots")
 
 
-def seed_rebalance_suggestions(db: Session, vehicles: list[Vehicle], job_runs: list[JobRun]) -> None:
+def seed_rebalance_suggestions(
+    db: Session, vehicles: list[Vehicle], job_runs: list[JobRun]
+) -> None:
     reasons = [
         "High demand predicted in this zone",
         "No vehicles within 2 km of cluster centroid",
@@ -380,23 +462,32 @@ def run(*, reset: bool = False):
         if reset:
             print("⚠️  Resetting all data…")
             for table in [
-                "vehicle_rebalance_suggestions", "demand_snapshots", "job_runs",
-                "tracking_events", "notifications", "route_waypoints", "route_plans",
-                "cluster_runs", "ride_requests", "virtual_stops", "vehicles", "users",
+                "vehicle_rebalance_suggestions",
+                "demand_snapshots",
+                "job_runs",
+                "tracking_events",
+                "notifications",
+                "route_waypoints",
+                "route_plans",
+                "cluster_runs",
+                "ride_requests",
+                "virtual_stops",
+                "vehicles",
+                "users",
             ]:
                 try:
-                    db.execute(__import__("sqlalchemy").text(f"DELETE FROM {table}"))
-                except Exception as e:
+                    db.execute(text(f"DELETE FROM {table}"))
+                except SQLAlchemyError as e:
                     print(f"   (skip {table}: {e})")
             db.commit()
             print("   Done.\n")
 
         print("Seeding…")
-        users    = seed_users(db)
+        users = seed_users(db)
         vehicles = seed_vehicles(db)
-        admin    = next((u for u in users if u.role == "admin"), users[-1])
+        admin = next((u for u in users if u.role == "admin"), users[-1])
 
-        rides    = seed_rides(db, users, n=60)
+        rides = seed_rides(db, users, n=60)
         seed_virtual_stops(db, rides)
         seed_cluster_runs(db, admin, rides)
         seed_tracking_events(db, vehicles)

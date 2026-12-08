@@ -1,9 +1,8 @@
-import bcrypt
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 
+import bcrypt
 import jwt
 from fastapi import Depends, HTTPException, WebSocket, status
 from fastapi.security import OAuth2PasswordBearer
@@ -14,8 +13,8 @@ from sqlalchemy.orm import Session
 from config import (
     ALLOWED_ORIGINS,
     AUTH_PROVIDER,
-    CLERK_AUDIENCE,
     CLERK_ALLOW_NATIVE_CLIENTS,
+    CLERK_AUDIENCE,
     CLERK_AUTHORIZED_PARTIES,
     CLERK_ISSUER,
     CLERK_JWKS_URL,
@@ -27,10 +26,10 @@ from models.user import User
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="")
 logger = logging.getLogger(__name__)
-_clerk_jwks_client: Optional[jwt.PyJWKClient] = None
+_clerk_jwks_client: jwt.PyJWKClient | None = None
 
 
-def get_websocket_token(websocket: WebSocket) -> Optional[str]:
+def get_websocket_token(websocket: WebSocket) -> str | None:
     """Bearer token for WebSocket auth: header, then `bearer, <JWT>` subprotocol, then HttpOnly cookie.
 
     `?token=<JWT>` is accepted last for Flutter's web_socket_channel, which cannot negotiate
@@ -40,7 +39,10 @@ def get_websocket_token(websocket: WebSocket) -> Optional[str]:
     if authorization.lower().startswith("bearer "):
         return authorization[7:].strip() or None
 
-    protocols = [part.strip() for part in websocket.headers.get("sec-websocket-protocol", "").split(",")]
+    protocols = [
+        part.strip()
+        for part in websocket.headers.get("sec-websocket-protocol", "").split(",")
+    ]
     if len(protocols) >= 2 and protocols[0].lower() == "bearer":
         return protocols[1] or None
 
@@ -70,14 +72,21 @@ def get_jwks_client() -> jwt.PyJWKClient:
 
 def hash_password(password: str) -> str:
     """Hash a seed-only placeholder password for legacy fixture data."""
-    return bcrypt.hashpw(password.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
+    return bcrypt.hashpw(password.encode("utf-8")[:72], bcrypt.gensalt()).decode(
+        "utf-8"
+    )
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     """Check a plaintext password against a bcrypt hash (local mobile auth)."""
     try:
-        return bcrypt.checkpw(password.encode("utf-8")[:72], password_hash.encode("utf-8"))
+        return bcrypt.checkpw(
+            password.encode("utf-8")[:72], password_hash.encode("utf-8")
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
     except Exception:
+        logger.debug("Unexpected bcrypt verification failure", exc_info=True)
         return False
 
 
@@ -94,7 +103,7 @@ def create_local_token(user_id: int) -> str:
     return jwt.encode(payload, LOCAL_JWT_SECRET, algorithm="HS256")
 
 
-def decode_local_token(token: str) -> Optional[int]:
+def decode_local_token(token: str) -> int | None:
     """Return the user_id if this is a valid local JWT, else None."""
     try:
         payload = jwt.decode(token, LOCAL_JWT_SECRET, algorithms=["HS256"])
@@ -117,17 +126,23 @@ def decode_local_token(token: str) -> Optional[int]:
 def decode_clerk_token(token: str) -> dict:
     """Verify Clerk JWT via JWKS."""
     if AUTH_PROVIDER != "clerk":
-        raise HTTPException(status_code=500, detail="Clerk authentication is not enabled")
+        raise HTTPException(
+            status_code=500, detail="Clerk authentication is not enabled"
+        )
 
     try:
         client = get_jwks_client()
         signing_key = client.get_signing_key_from_jwt(token)
         # Issuer may or may not end with slash.
-        kwargs = {"options": {"verify_aud": bool(CLERK_AUDIENCE), "verify_iss": False}}
-        if CLERK_AUDIENCE:
-            kwargs["audience"] = CLERK_AUDIENCE
         # Allow 60s clock skew.
-        payload = jwt.decode(token, signing_key.key, algorithms=["RS256"], leeway=60, **kwargs)
+        payload = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            leeway=60,
+            audience=CLERK_AUDIENCE or None,
+            options={"verify_aud": bool(CLERK_AUDIENCE), "verify_iss": False},
+        )
         token_issuer = str(payload.get("iss", "")).rstrip("/")
         expected_issuer = CLERK_ISSUER.rstrip("/")
         if not expected_issuer or token_issuer != expected_issuer:
@@ -137,23 +152,31 @@ def decode_clerk_token(token: str) -> dict:
         authorized_parties = CLERK_AUTHORIZED_PARTIES or ALLOWED_ORIGINS
         token_azp = payload.get("azp")
         native_client_without_azp = CLERK_ALLOW_NATIVE_CLIENTS and not token_azp
-        if authorized_parties and not native_client_without_azp and (
-            not token_azp or str(token_azp).rstrip("/") not in authorized_parties
+        if (
+            authorized_parties
+            and not native_client_without_azp
+            and (not token_azp or str(token_azp).rstrip("/") not in authorized_parties)
         ):
-            raise jwt.InvalidAudienceError("Clerk token authorized party is not allowed")
+            raise jwt.InvalidAudienceError(
+                "Clerk token authorized party is not allowed"
+            )
         return payload
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
-            status_code=401, detail="Clerk token has expired", headers={"WWW-Authenticate": "Bearer"}
+            status_code=401,
+            detail="Clerk token has expired",
+            headers={"WWW-Authenticate": "Bearer"},
         ) from exc
     except (jwt.InvalidTokenError, jwt.PyJWKClientError) as exc:
         logger.warning("Clerk token rejected: %s: %s", exc.__class__.__name__, exc)
         raise HTTPException(
-            status_code=401, detail="Invalid Clerk authentication token", headers={"WWW-Authenticate": "Bearer"}
+            status_code=401,
+            detail="Invalid Clerk authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
 
-def normalize_email(email: Optional[str]) -> str:
+def normalize_email(email: str | None) -> str:
     """Normalize an email for storage and case-insensitive identity checks."""
     return (email or "").strip().lower()
 
@@ -167,7 +190,9 @@ def get_or_create_user_from_payload(payload: dict, db: Session) -> User:
     clerk_user_id = payload.get("sub")
     if not clerk_user_id:
         raise HTTPException(
-            status_code=401, detail="Clerk token missing subject claim", headers={"WWW-Authenticate": "Bearer"}
+            status_code=401,
+            detail="Clerk token missing subject claim",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
     user = db.query(User).filter(User.clerk_user_id == clerk_user_id).first()
@@ -176,7 +201,10 @@ def get_or_create_user_from_payload(payload: dict, db: Session) -> User:
 
     email = normalize_email(payload.get("email") or payload.get("email_address"))
     name = payload.get("name") or payload.get("first_name")
-    if email and db.query(User).filter(func.lower(User.email) == email).first() is not None:
+    if (
+        email
+        and db.query(User).filter(func.lower(User.email) == email).first() is not None
+    ):
         # Never attach a Clerk identity to an existing account by email: local emails are
         # unverified, so anyone could pre-claim a victim's address and inherit their row.
         raise HTTPException(
@@ -198,7 +226,7 @@ def get_or_create_user_from_payload(payload: dict, db: Session) -> User:
     db.add(user)
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         # Creation race: use winner.
         db.rollback()
         user = db.query(User).filter(User.clerk_user_id == clerk_user_id).first()
@@ -206,7 +234,7 @@ def get_or_create_user_from_payload(payload: dict, db: Session) -> User:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Account already exists. Please sign in with your original method.",
-            )
+            ) from exc
     db.refresh(user)
     return user
 
@@ -218,14 +246,18 @@ def get_user_from_token(token: str, db: Session) -> User:
         user = db.query(User).filter(User.id == local_user_id).first()
         if not user:
             raise HTTPException(
-                status_code=401, detail="User not found", headers={"WWW-Authenticate": "Bearer"}
+                status_code=401,
+                detail="User not found",
+                headers={"WWW-Authenticate": "Bearer"},
             )
         return user
     payload = decode_clerk_token(token)
     return get_or_create_user_from_payload(payload, db)
 
 
-def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
+def get_current_user(
+    token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
+) -> User:
     """Auth dependency; returns current user."""
     return get_user_from_token(token, db)
 

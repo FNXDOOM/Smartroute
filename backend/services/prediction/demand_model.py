@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import pickle
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Dict, Iterable, List, Optional
-import pickle
+from typing import Any
 
 import numpy as np
 from sqlalchemy import func
@@ -18,12 +19,14 @@ from services.prediction.feature_engineering import (
 from services.prediction.model_contract import FEATURE_ORDER, MODEL_PATH
 from utils.ride_scope import LIVE_MODE
 
+
 @lru_cache(maxsize=1)
 def load_model() -> Any | None:
     if not MODEL_PATH.exists():
         return None
     with MODEL_PATH.open("rb") as handle:
         return pickle.load(handle)
+
 
 def _count_historical_requests(
     db: Session,
@@ -42,7 +45,8 @@ def _count_historical_requests(
         .count()
     )
 
-def _predict_with_model(features: Dict[str, int]) -> Optional[float]:
+
+def _predict_with_model(features: dict[str, int]) -> float | None:
     model = load_model()
     if model is None:
         return None
@@ -51,7 +55,8 @@ def _predict_with_model(features: Dict[str, int]) -> Optional[float]:
     prediction = model.predict(vector)
     return float(np.asarray(prediction).reshape(-1)[0])
 
-def _fallback_prediction(features: Dict[str, int]) -> float:
+
+def _fallback_prediction(features: dict[str, int]) -> float:
     demand = float(features["historical_count"])
     hour = features["hour"]
     day_of_week = features["day_of_week"]
@@ -71,14 +76,17 @@ def _fallback_prediction(features: Dict[str, int]) -> float:
 
     return max(0.0, round(demand + 0.5, 2))
 
+
 def predict_zone_demand(
     db: Session,
     *,
     h3_index: str,
     reference_time: datetime,
     lookback_days: int = 30,
-) -> Dict[str, Any]:
-    historical_count = _count_historical_requests(db, h3_index=h3_index, lookback_days=lookback_days)
+) -> dict[str, Any]:
+    historical_count = _count_historical_requests(
+        db, h3_index=h3_index, lookback_days=lookback_days
+    )
     engineered = build_demand_features(
         h3_index=h3_index,
         reference_time=reference_time,
@@ -104,6 +112,7 @@ def predict_zone_demand(
         "features": feature_dict,
     }
 
+
 def demand_count_query(db: Session, threshold: datetime):
     """Grouped live-ride counts, shared by the demand jobs and EXPLAIN script."""
     return (
@@ -123,10 +132,14 @@ def count_requests_by_h3(
     reference_time: datetime,
     lookback_days: int,
     resolution: int = 9,
-) -> Dict[str, int]:
+) -> dict[str, int]:
     """One grouped query plus a small null-H3 fallback, instead of a count per zone."""
     threshold = reference_time - timedelta(days=lookback_days)
-    counts = dict(demand_count_query(db, threshold).all())
+    counts = {
+        index: count
+        for index, count in demand_count_query(db, threshold).all()
+        if index is not None  # Already excluded by demand_count_query.
+    }
     null_rows = (
         db.query(RideRequest.pickup_lat, RideRequest.pickup_lng)
         .filter(
@@ -148,8 +161,8 @@ def predict_zone_demands(
     h3_indexes: Iterable[str],
     reference_time: datetime,
     lookback_days: int = 30,
-    counts_by_h3: Optional[Dict[str, int]] = None,
-) -> List[Dict[str, Any]]:
+    counts_by_h3: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
     """Batch demand prediction: one count query and one model.predict call."""
     indexes = sorted({index for index in h3_indexes if index})
     if not indexes:
@@ -157,7 +170,7 @@ def predict_zone_demands(
     counts = counts_by_h3 or count_requests_by_h3(
         db, reference_time=reference_time, lookback_days=lookback_days
     )
-    features: List[Dict[str, int]] = []
+    features: list[dict[str, int]] = []
     for h3_index in indexes:
         engineered = build_demand_features(
             h3_index=h3_index,
@@ -167,16 +180,20 @@ def predict_zone_demands(
         features.append(features_to_dict(engineered))
 
     model = load_model()
-    predictions: List[Optional[float]] = [None] * len(indexes)
+    predictions: list[float | None] = [None] * len(indexes)
     if model is not None:
         matrix = np.array(
             [[feature[column] for column in FEATURE_ORDER] for feature in features],
             dtype=float,
         )
-        predictions = [float(value) for value in np.asarray(model.predict(matrix)).reshape(-1)]
+        predictions = [
+            float(value) for value in np.asarray(model.predict(matrix)).reshape(-1)
+        ]
 
-    results: List[Dict[str, Any]] = []
-    for h3_index, feature, prediction in zip(indexes, features, predictions):
+    results: list[dict[str, Any]] = []
+    for h3_index, feature, prediction in zip(
+        indexes, features, predictions, strict=False
+    ):
         if prediction is None:
             predicted = _fallback_prediction(feature)
             method = "heuristic_fallback"
@@ -185,14 +202,16 @@ def predict_zone_demands(
             predicted = max(0.0, float(prediction))
             method = "xgboost_model"
             model_name = MODEL_PATH.name
-        results.append({
-            "h3_index": h3_index,
-            "historical_request_count": int(feature["historical_count"]),
-            "predicted_demand": predicted,
-            "model_name": model_name,
-            "method": method,
-            "features": feature,
-        })
+        results.append(
+            {
+                "h3_index": h3_index,
+                "historical_request_count": int(feature["historical_count"]),
+                "predicted_demand": predicted,
+                "model_name": model_name,
+                "method": method,
+                "features": feature,
+            }
+        )
     return results
 
 
@@ -202,11 +221,10 @@ def build_heatmap_cells(
     reference_time: datetime,
     lookback_days: int,
     h3_indexes: Iterable[str],
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     return predict_zone_demands(
         db,
         h3_indexes=h3_indexes,
         reference_time=reference_time,
         lookback_days=lookback_days,
     )
-

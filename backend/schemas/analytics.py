@@ -1,5 +1,4 @@
 from datetime import date, datetime
-from typing import Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -8,7 +7,7 @@ class AnalyticsOverviewResponse(BaseModel):
     status: str
     generated_at: datetime
     total_rides: int
-    rides_by_status: Dict[str, int]
+    rides_by_status: dict[str, int]
     total_vehicles: int
     idle_vehicles: int
     active_vehicles: int
@@ -37,18 +36,18 @@ class AnalyticsDailyResponse(BaseModel):
     status: str
     start_date: date
     end_date: date
-    points: List[AnalyticsDailyPoint]
+    points: list[AnalyticsDailyPoint]
 
 
 class MonitoringSample(BaseModel):
-    labels: Dict[str, str]
+    labels: dict[str, str]
     value: float
 
 
 class MonitoringPrometheusState(BaseModel):
     reachable: bool
-    detail: Optional[str]
-    series: Dict[str, List[MonitoringSample]]
+    detail: str | None
+    series: dict[str, list[MonitoringSample]]
 
 
 class MonitoringJobStat(BaseModel):
@@ -56,7 +55,7 @@ class MonitoringJobStat(BaseModel):
     runs: int
     succeeded: int
     failed: int
-    seconds_since_last_run: Optional[float]
+    seconds_since_last_run: float | None
 
 
 class MonitoringJobFailure(BaseModel):
@@ -67,8 +66,8 @@ class MonitoringJobFailure(BaseModel):
 
 class MonitoringJobsState(BaseModel):
     window_hours: int
-    jobs: List[MonitoringJobStat]
-    recent_failures: List[MonitoringJobFailure]
+    jobs: list[MonitoringJobStat]
+    recent_failures: list[MonitoringJobFailure]
 
 
 class MonitoringResponse(BaseModel):
@@ -76,4 +75,3 @@ class MonitoringResponse(BaseModel):
     generated_at: datetime
     prometheus: MonitoringPrometheusState
     jobs: MonitoringJobsState
-

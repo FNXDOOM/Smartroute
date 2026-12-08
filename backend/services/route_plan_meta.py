@@ -1,6 +1,6 @@
 """Typed interface to the RoutePlan.route_metadata JSON bag; these wire keys are read straight by the frontend, so they must not change."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # Wire keys.
 _PROBLEM = "problem"
@@ -24,17 +24,18 @@ ACCEPTED = "accepted"
 COMPLETED = "completed"
 
 
-def _bag(route_plan) -> Dict[str, Any]:
+def _bag(route_plan) -> dict[str, Any]:
     """A writable copy of the bag; hand it back through ``_store``."""
     metadata = route_plan.route_metadata
     return dict(metadata) if isinstance(metadata, dict) else {}
 
 
-def _store(route_plan, bag: Dict[str, Any]) -> None:
+def _store(route_plan, bag: dict[str, Any]) -> None:
     route_plan.route_metadata = bag
 
 
 # -- reads -------------------------------------------------------------------
+
 
 def problem(route_plan) -> str:
     """The routing problem this plan was solved for; ``pdp`` when unset."""
@@ -51,24 +52,24 @@ def is_driver_accepted(route_plan) -> bool:
     return bool(_bag(route_plan).get(_DRIVER_ACCEPTED))
 
 
-def run_status(route_plan) -> Optional[str]:
+def run_status(route_plan) -> str | None:
     """The carpool run's own status, or ``None`` for a plain route."""
     return _bag(route_plan).get(_RUN_STATUS)
 
 
-def assigned_stop_ids(route_plan) -> List[int]:
+def assigned_stop_ids(route_plan) -> list[int]:
     return list(_bag(route_plan).get(_ASSIGNED_STOP_IDS) or [])
 
 
-def assigned_dropoff_request_ids(route_plan) -> List[int]:
+def assigned_dropoff_request_ids(route_plan) -> list[int]:
     return list(_bag(route_plan).get(_ASSIGNED_DROPOFF_IDS) or [])
 
 
-def geometry(route_plan) -> List[Any]:
+def geometry(route_plan) -> list[Any]:
     return _bag(route_plan).get(_GEOMETRY) or []
 
 
-def legs(route_plan) -> List[Any]:
+def legs(route_plan) -> list[Any]:
     return _bag(route_plan).get(_LEGS) or []
 
 
@@ -82,6 +83,7 @@ def is_geometry_resolved(route_plan) -> bool:
 
 
 # -- writes ------------------------------------------------------------------
+
 
 def mark_driver_accepted(route_plan, accepted_at: str) -> None:
     """Record acceptance, which also closes a carpool run to new riders."""
@@ -108,7 +110,9 @@ def mark_cancelled(route_plan, reason: str) -> None:
     _store(route_plan, bag)
 
 
-def record_detach(route_plan, *, remaining: bool, dropoff_request_ids: List[int]) -> None:
+def record_detach(
+    route_plan, *, remaining: bool, dropoff_request_ids: list[int]
+) -> None:
     """Record a rider leaving the itinerary and whether others remain."""
     bag = _bag(route_plan)
     bag[_ASSIGNED_DROPOFF_IDS] = dropoff_request_ids

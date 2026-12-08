@@ -1,13 +1,24 @@
 """Prometheus exposition for the API: job health comes from job_runs, the only channel to the portless worker; /proc metrics are absent on Windows."""
 
+import logging
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Optional
 
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Histogram, generate_latest
-from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
+from prometheus_client import (
+    REGISTRY,
+    Counter,
+    Histogram,
+    exposition,
+    generate_latest,
+)
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
+from prometheus_client.registry import Collector
 from sqlalchemy import case, func
 
 from models.job_run import JobRun
+
+logger = logging.getLogger(__name__)
+CONTENT_TYPE_LATEST = exposition.CONTENT_TYPE_LATEST
 
 # Covers a stalled 60s schedule while staying narrow enough for the index.
 JOB_WINDOW_HOURS = 24
@@ -44,7 +55,7 @@ def route_label(request) -> str:
     return getattr(route, "path", None) or UNMATCHED_ROUTE
 
 
-def _epoch(value: Optional[datetime]) -> float:
+def _epoch(value: datetime | None) -> float:
     """Seconds since the epoch; SQLite hands back naive datetimes."""
     if value is None:
         return 0.0
@@ -53,13 +64,13 @@ def _epoch(value: Optional[datetime]) -> float:
     return value.timestamp()
 
 
-class JobRunCollector:
+class JobRunCollector(Collector):
     """Emits job_runs-derived series, computed at scrape time."""
 
     def __init__(self, session_factory):
         self._session_factory = session_factory
 
-    def collect(self) -> Iterator:
+    def collect(self) -> Iterator[Metric]:
         last_success = GaugeMetricFamily(
             "job_last_success_timestamp_seconds",
             "Start of the most recent successful run of a background job.",
@@ -75,23 +86,39 @@ class JobRunCollector:
             f"Background job runs recorded in the last {JOB_WINDOW_HOURS} hours.",
             labels=["job", "status"],
         )
-        db_up = GaugeMetricFamily("app_database_up", "1 when the scrape could read job_runs.")
+        db_up = GaugeMetricFamily(
+            "app_database_up", "1 when the scrape could read job_runs."
+        )
 
         try:
             rows = self._query()
-        except Exception:  # noqa: BLE001 — one bad query must not void the whole payload
+        except Exception:
+            logger.debug("Job metrics query failed", exc_info=True)
             db_up.add_metric([], 0)
             yield db_up
             return
 
         db_up.add_metric([], 1)
-        for job_name, succeeded, failed, running, partial, newest, newest_success in rows:
+        for (
+            job_name,
+            succeeded,
+            failed,
+            running,
+            partial,
+            newest,
+            newest_success,
+        ) in rows:
             name = job_name or "unknown"
             if newest is not None:
                 last_run.add_metric([name], _epoch(newest))
             if newest_success is not None:
                 last_success.add_metric([name], _epoch(newest_success))
-            for status, count in (("success", succeeded), ("failed", failed), ("running", running), ("partial", partial)):
+            for status, count in (
+                ("success", succeeded),
+                ("failed", failed),
+                ("running", running),
+                ("partial", partial),
+            ):
                 recent.add_metric([name, status], count or 0)
 
         yield db_up
@@ -113,7 +140,9 @@ class JobRunCollector:
                     func.sum(case((JobRun.status == "running", 1), else_=0)),
                     func.sum(case((JobRun.status == "partial", 1), else_=0)),
                     func.max(JobRun.started_at),
-                    func.max(case((JobRun.status.in_(SUCCESS_STATUSES), JobRun.started_at))),
+                    func.max(
+                        case((JobRun.status.in_(SUCCESS_STATUSES), JobRun.started_at))
+                    ),
                 )
                 .filter(JobRun.started_at >= cutoff)
                 .group_by(JobRun.job_name)

@@ -1,5 +1,3 @@
-from typing import List, Optional
-
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -39,7 +37,9 @@ def _require_admin_or_driver(current_user: User) -> None:
     ensure_active_driver(current_user)
 
 
-def _require_job_access(current_user: User, mode: str, db: Session, demo_run_id: Optional[str]) -> None:
+def _require_job_access(
+    current_user: User, mode: str, db: Session, demo_run_id: str | None
+) -> None:
     """Restrict live controls; demo playback is scoped to the caller's own run, as resetting one is."""
     if current_user.role in {"admin", "driver"}:
         ensure_active_driver(current_user)
@@ -47,14 +47,18 @@ def _require_job_access(current_user: User, mode: str, db: Session, demo_run_id:
     if mode == PRESENTATION_DEMO_MODE:
         if not demo_run_id:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="demo_run_id is required for presentation demo runs",
             )
-        owns_run = db.query(RideRequest.id).filter(
-            RideRequest.mode == PRESENTATION_DEMO_MODE,
-            RideRequest.demo_run_id == demo_run_id,
-            RideRequest.user_id == current_user.id,
-        ).first()
+        owns_run = (
+            db.query(RideRequest.id)
+            .filter(
+                RideRequest.mode == PRESENTATION_DEMO_MODE,
+                RideRequest.demo_run_id == demo_run_id,
+                RideRequest.user_id == current_user.id,
+            )
+            .first()
+        )
         if not owns_run:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -85,7 +89,7 @@ def get_job_status(current_user: User = Depends(get_current_user)):
     )
 
 
-@router.get("/runs", response_model=List[JobRunResponse])
+@router.get("/runs", response_model=list[JobRunResponse])
 def list_job_runs(
     limit: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
@@ -95,15 +99,17 @@ def list_job_runs(
     _require_admin_or_driver(current_user)
     query = db.query(JobRun)
     if current_user.role != "admin":
-        query = query.filter(or_(
-            JobRun.job_name != "optimize_route",
-            JobRun.triggered_by_user_id == current_user.id,
-        ))
+        query = query.filter(
+            or_(
+                JobRun.job_name != "optimize_route",
+                JobRun.triggered_by_user_id == current_user.id,
+            )
+        )
     runs = query.order_by(JobRun.started_at.desc()).limit(limit).all()
     return [JobRunResponse.model_validate(run) for run in runs]
 
 
-@router.get("/demand-snapshots", response_model=List[DemandSnapshotResponse])
+@router.get("/demand-snapshots", response_model=list[DemandSnapshotResponse])
 def list_demand_snapshots(
     limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
@@ -111,11 +117,18 @@ def list_demand_snapshots(
 ):
     """Return recent demand forecasts."""
     _require_admin_or_driver(current_user)
-    snapshots = db.query(DemandSnapshot).order_by(DemandSnapshot.created_at.desc()).limit(limit).all()
+    snapshots = (
+        db.query(DemandSnapshot)
+        .order_by(DemandSnapshot.created_at.desc())
+        .limit(limit)
+        .all()
+    )
     return [DemandSnapshotResponse.model_validate(snapshot) for snapshot in snapshots]
 
 
-@router.get("/rebalance-suggestions", response_model=List[VehicleRebalanceSuggestionResponse])
+@router.get(
+    "/rebalance-suggestions", response_model=list[VehicleRebalanceSuggestionResponse]
+)
 def list_rebalance_suggestions(
     limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
@@ -129,13 +142,16 @@ def list_rebalance_suggestions(
         .limit(limit)
         .all()
     )
-    return [VehicleRebalanceSuggestionResponse.model_validate(suggestion) for suggestion in suggestions]
+    return [
+        VehicleRebalanceSuggestionResponse.model_validate(suggestion)
+        for suggestion in suggestions
+    ]
 
 
 @router.post("/run/auto-dispatch", response_model=dict)
 def run_auto_dispatch_now(
     mode: str = Query(LIVE_MODE, description="live | presentation_demo"),
-    demo_run_id: Optional[str] = Query(None, min_length=1, max_length=64),
+    demo_run_id: str | None = Query(None, min_length=1, max_length=64),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -151,13 +167,15 @@ def run_auto_dispatch_now(
             demo_run_id=demo_run_id,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
 
 
 @router.post("/run/clustering", response_model=dict)
 def run_cluster_now(
     mode: str = Query(LIVE_MODE, description="live | presentation_demo"),
-    demo_run_id: Optional[str] = Query(None, min_length=1, max_length=64),
+    demo_run_id: str | None = Query(None, min_length=1, max_length=64),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -173,7 +191,9 @@ def run_cluster_now(
             demo_run_id=demo_run_id,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
 
 
 @router.post("/run/demand", response_model=dict)
@@ -183,7 +203,9 @@ def run_demand_now(
 ):
     """Refresh demand predictions immediately."""
     _require_admin_or_driver(current_user)
-    return run_demand_refresh_job(db, triggered_by_user_id=current_user.id, is_scheduled=False)
+    return run_demand_refresh_job(
+        db, triggered_by_user_id=current_user.id, is_scheduled=False
+    )
 
 
 @router.post("/run/rebalance", response_model=dict)
@@ -193,4 +215,6 @@ def run_rebalance_now(
 ):
     """Generate vehicle-rebalancing suggestions immediately."""
     _require_admin_or_driver(current_user)
-    return run_vehicle_rebalance_job(db, triggered_by_user_id=current_user.id, is_scheduled=False)
+    return run_vehicle_rebalance_job(
+        db, triggered_by_user_id=current_user.id, is_scheduled=False
+    )

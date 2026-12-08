@@ -24,7 +24,11 @@ def _proxy_url(value: str, base_url: str) -> str:
     parsed = urlsplit(value)
     if parsed.hostname != STADIA_HOST:
         return value
-    query = [(key, item) for key, item in parse_qsl(parsed.query, keep_blank_values=True) if key != "api_key"]
+    query = [
+        (key, item)
+        for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "api_key"
+    ]
     suffix = f"?{urlencode(query)}" if query else ""
     # MapLibre needs absolute sprite URLs.
     return f"{base_url.rstrip('/')}{PROXY_PREFIX}{parsed.path}{suffix}"
@@ -48,8 +52,12 @@ def stadia_style(request: Request, _: User = Depends(get_current_user)):
     try:
         style = _rewrite_style(deepcopy(fetch_stadia_style()), base_url)
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-    return JSONResponse(content=style, headers={"Cache-Control": "private, max-age=300"})
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+    return JSONResponse(
+        content=style, headers={"Cache-Control": "private, max-age=300"}
+    )
 
 
 @router.get("/resource/{resource_path:path}")
@@ -63,7 +71,9 @@ def stadia_resource(
     try:
         content, content_type = fetch_stadia_resource(resource_path)
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
     if content_type == "application/json" or resource_path.lower().endswith(".json"):
         try:
             content = json.dumps(

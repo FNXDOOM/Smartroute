@@ -1,34 +1,38 @@
 from __future__ import annotations
 
+import logging
 import random
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Tuple
 
 from database import create_db_tables, drop_db_tables, get_db
-from models import *  # noqa: F401,F403 - register ORM models
-from models.cluster_run import ClusterRun
-from models.ride_request import RideRequest
-from models.route_plan import RoutePlan
-from models.tracking_event import TrackingEvent
-from models.user import User
-from models.vehicle import Vehicle
-from models.virtual_stop import VirtualStop
+from models import (
+    ClusterRun,
+    RideRequest,
+    RoutePlan,
+    TrackingEvent,
+    User,
+    Vehicle,
+    VirtualStop,
+)
+from routers.route import optimize_routes
+from schemas.route import VRPRequest
 from services.background_jobs import run_cluster_job
 from services.clustering.h3_partitioner import get_h3_index
 from services.notifications import create_notification, create_notifications_for_users
-from routers.route import optimize_routes
-from schemas.route import VRPRequest
 from utils.auth_utils import hash_password
 
+logger = logging.getLogger(__name__)
 
-CITY_PRESETS: Dict[str, Tuple[float, float]] = {
+CITY_PRESETS: dict[str, tuple[float, float]] = {
     "bengaluru": (12.9716, 77.5946),
     "new_york": (40.7128, -74.0060),
     "london": (51.5074, -0.1278),
 }
 
 
-def _point(rng: random.Random, center_lat: float, center_lng: float, spread: float = 0.02) -> Tuple[float, float]:
+def _point(
+    rng: random.Random, center_lat: float, center_lng: float, spread: float = 0.02
+) -> tuple[float, float]:
     return (
         center_lat + rng.uniform(-spread, spread),
         center_lng + rng.uniform(-spread, spread),
@@ -39,13 +43,17 @@ def _get_or_create_user(db, *, name: str, email: str, password: str, role: str) 
     user = db.query(User).filter(User.email == email).first()
     if user:
         return user
-    user = User(name=name, email=email, password_hash=hash_password(password), role=role)
+    user = User(
+        name=name, email=email, password_hash=hash_password(password), role=role
+    )
     db.add(user)
     db.flush()
     return user
 
 
-def _get_or_create_vehicle(db, *, license_plate: str, capacity: int, lat: float, lng: float) -> Vehicle:
+def _get_or_create_vehicle(
+    db, *, license_plate: str, capacity: int, lat: float, lng: float
+) -> Vehicle:
     vehicle = db.query(Vehicle).filter(Vehicle.license_plate == license_plate).first()
     if vehicle:
         vehicle.capacity = capacity
@@ -68,19 +76,23 @@ def _get_or_create_vehicle(db, *, license_plate: str, capacity: int, lat: float,
 def _seed_ride_requests(
     db,
     *,
-    passengers: List[User],
+    passengers: list[User],
     rng: random.Random,
-    city_center: Tuple[float, float],
+    city_center: tuple[float, float],
     count: int,
     start_hours_ago: int,
     status: str = "pending",
     pickup_spread: float = 0.0015,
-) -> List[RideRequest]:
-    rides: List[RideRequest] = []
+) -> list[RideRequest]:
+    rides: list[RideRequest] = []
     for index in range(count):
         passenger = passengers[index % len(passengers)]
-        pickup_lat, pickup_lng = _point(rng, city_center[0], city_center[1], spread=pickup_spread)
-        dest_lat, dest_lng = _point(rng, city_center[0] + 0.01, city_center[1] + 0.01, spread=0.025)
+        pickup_lat, pickup_lng = _point(
+            rng, city_center[0], city_center[1], spread=pickup_spread
+        )
+        dest_lat, dest_lng = _point(
+            rng, city_center[0] + 0.01, city_center[1] + 0.01, spread=0.025
+        )
         request = RideRequest(
             user_id=passenger.id,
             pickup_lat=pickup_lat,
@@ -89,7 +101,8 @@ def _seed_ride_requests(
             dest_lng=dest_lng,
             status=status,
             h3_index=get_h3_index(pickup_lat, pickup_lng, resolution=9),
-            request_time=datetime.now(timezone.utc) - timedelta(hours=start_hours_ago + index),
+            request_time=datetime.now(timezone.utc)
+            - timedelta(hours=start_hours_ago + index),
         )
         db.add(request)
         db.flush()
@@ -111,16 +124,20 @@ def _seed_ride_requests(
 def _seed_completed_history(
     db,
     *,
-    passengers: List[User],
+    passengers: list[User],
     rng: random.Random,
-    city_center: Tuple[float, float],
+    city_center: tuple[float, float],
     count: int,
-) -> List[RideRequest]:
-    rides: List[RideRequest] = []
+) -> list[RideRequest]:
+    rides: list[RideRequest] = []
     for index in range(count):
         passenger = passengers[index % len(passengers)]
-        pickup_lat, pickup_lng = _point(rng, city_center[0], city_center[1], spread=0.03)
-        dest_lat, dest_lng = _point(rng, city_center[0] + 0.015, city_center[1] + 0.015, spread=0.03)
+        pickup_lat, pickup_lng = _point(
+            rng, city_center[0], city_center[1], spread=0.03
+        )
+        dest_lat, dest_lng = _point(
+            rng, city_center[0] + 0.015, city_center[1] + 0.015, spread=0.03
+        )
         status = "completed" if index % 2 == 0 else "cancelled"
         request = RideRequest(
             user_id=passenger.id,
@@ -149,7 +166,15 @@ def _seed_completed_history(
     return rides
 
 
-def _emit_tracking_sample(db, *, vehicle: Vehicle, current_user: User, route_passenger_user_ids: List[int], lat: float, lng: float):
+def _emit_tracking_sample(
+    db,
+    *,
+    vehicle: Vehicle,
+    current_user: User,
+    route_passenger_user_ids: list[int],
+    lat: float,
+    lng: float,
+):
     vehicle.lat = lat
     vehicle.lng = lng
     vehicle.status = "en_route"
@@ -199,12 +224,15 @@ def _create_manual_demo_clusters(
     db,
     *,
     admin: User,
-    rides: List[RideRequest],
-    city_center: Tuple[float, float],
-) -> Dict:
+    rides: list[RideRequest],
+    city_center: tuple[float, float],
+) -> dict:
     hotspot_offsets = [(-0.01, -0.01), (0.0, 0.012), (0.014, -0.008)]
     cluster_summary = []
-    next_cluster_id = (db.query(VirtualStop.cluster_id).order_by(VirtualStop.cluster_id.desc()).first() or (0,))[0] + 1
+    next_cluster_id = (
+        db.query(VirtualStop.cluster_id).order_by(VirtualStop.cluster_id.desc()).first()
+        or (0,)
+    )[0] + 1
 
     for index, offset in enumerate(hotspot_offsets):
         cluster_rides = rides[index * 8 : (index + 1) * 8]
@@ -272,7 +300,9 @@ def _create_manual_demo_clusters(
 def seed_database(city: str, reset: bool = False):
     city_key = city.lower().strip()
     if city_key not in CITY_PRESETS:
-        raise ValueError(f"Unsupported city '{city}'. Choose one of: {', '.join(CITY_PRESETS)}")
+        raise ValueError(
+            f"Unsupported city '{city}'. Choose one of: {', '.join(CITY_PRESETS)}"
+        )
 
     if reset:
         drop_db_tables()
@@ -322,7 +352,7 @@ def seed_database(city: str, reset: bool = False):
             for index in range(1, 5)
         ]
 
-        pending_rides: List[RideRequest] = []
+        pending_rides: list[RideRequest] = []
         hotspot_offsets = [(-0.01, -0.01), (0.0, 0.012), (0.014, -0.008)]
         for hotspot_index, offset in enumerate(hotspot_offsets):
             hotspot_center = (center_lat + offset[0], center_lng + offset[1])
@@ -368,7 +398,10 @@ def seed_database(city: str, reset: bool = False):
 
         route_payload = VRPRequest(
             vehicle_ids=[vehicle.id for vehicle in vehicles],
-            virtual_stop_ids=[stop.id for stop in db.query(VirtualStop).order_by(VirtualStop.id.asc()).all()],
+            virtual_stop_ids=[
+                stop.id
+                for stop in db.query(VirtualStop).order_by(VirtualStop.id.asc()).all()
+            ],
             depot_lat=center_lat,
             depot_lng=center_lng,
             source_cluster_run_id=cluster_result.get("cluster_run_id"),
@@ -376,19 +409,28 @@ def seed_database(city: str, reset: bool = False):
         try:
             route_result = optimize_routes(route_payload, db=db, current_user=admin)
         except Exception as exc:
+            logger.debug("Demo route optimization failed", exc_info=True)
             route_result = {"status": "route_failed", "error": str(exc)}
 
         db.commit()
 
         first_vehicle = db.query(Vehicle).order_by(Vehicle.id.asc()).first()
         route_plan = db.query(RoutePlan).order_by(RoutePlan.created_at.desc()).first()
-        route_passenger_user_ids: List[int] = []
-        if route_plan and route_plan.route_metadata and isinstance(route_plan.route_metadata, dict):
+        route_passenger_user_ids: list[int] = []
+        if (
+            route_plan
+            and route_plan.route_metadata
+            and isinstance(route_plan.route_metadata, dict)
+        ):
             stop_ids = route_plan.route_metadata.get("assigned_stop_ids", []) or []
             if stop_ids:
-                virtual_stops = db.query(VirtualStop).filter(VirtualStop.id.in_(stop_ids)).all()
+                virtual_stops = (
+                    db.query(VirtualStop).filter(VirtualStop.id.in_(stop_ids)).all()
+                )
                 for virtual_stop in virtual_stops:
-                    route_passenger_user_ids.extend(request.user_id for request in virtual_stop.ride_requests)
+                    route_passenger_user_ids.extend(
+                        request.user_id for request in virtual_stop.ride_requests
+                    )
         if first_vehicle:
             _emit_tracking_sample(
                 db,

@@ -1,8 +1,11 @@
+import logging
+
 import numpy as np
-from typing import Tuple
+
+logger = logging.getLogger(__name__)
 
 
-def _extract_pickup_coords(request) -> Tuple[float, float]:
+def _extract_pickup_coords(request) -> tuple[float, float]:
     if hasattr(request, "pickup_lat") and hasattr(request, "pickup_lng"):
         return float(request.pickup_lat), float(request.pickup_lng)
     if hasattr(request, "lat") and hasattr(request, "lng"):
@@ -10,9 +13,7 @@ def _extract_pickup_coords(request) -> Tuple[float, float]:
     return float(request["pickup_lat"]), float(request["pickup_lng"])
 
 
-def cluster_passengers(
-    requests: list, min_cluster_size: int = 2
-) -> np.ndarray:
+def cluster_passengers(requests: list, min_cluster_size: int = 2) -> np.ndarray:
     """HDBSCAN leaf selection (finest clusters inside a 300 m epsilon), DBSCAN fallback; -1 labels are noise."""
     coords = np.array([_extract_pickup_coords(r) for r in requests], dtype=float)
 
@@ -24,6 +25,7 @@ def cluster_passengers(
 
     try:
         import hdbscan as _hdbscan
+
         clusterer = _hdbscan.HDBSCAN(
             min_cluster_size=min_cluster_size,
             min_samples=1,
@@ -36,7 +38,9 @@ def cluster_passengers(
         if (labels == -1).all():
             raise ValueError("HDBSCAN produced all-noise; using DBSCAN fallback")
     except Exception:
+        logger.debug("HDBSCAN failed; trying DBSCAN", exc_info=True)
         from sklearn.cluster import DBSCAN
+
         clusterer = DBSCAN(
             eps=epsilon_rad,
             min_samples=min_cluster_size,
@@ -50,7 +54,7 @@ def cluster_passengers(
 def get_cluster_groups(requests: list, labels: np.ndarray) -> dict:
     """Group requests by cluster label, dropping noise (-1)."""
     groups: dict = {}
-    for req, label in zip(requests, labels):
+    for req, label in zip(requests, labels, strict=False):
         if label == -1:
             continue
         groups.setdefault(int(label), []).append(req)

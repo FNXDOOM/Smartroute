@@ -5,8 +5,6 @@ the same route are legitimately at different points. Syncing both here keeps eve
 reads ``status`` working unchanged.
 """
 
-from typing import Optional
-
 from utils.ride_states import (
     RIDE_ARRIVING,
     RIDE_ASSIGNED,
@@ -78,11 +76,15 @@ CARPOOL_PROGRESS_STAGES = (
     CARPOOL_COMPLETED,
 )
 
-def stage_at_least(stage: Optional[str], minimum: str) -> bool:
+
+def stage_at_least(stage: str | None, minimum: str) -> bool:
     """Whether ``stage`` has already reached ``minimum`` on the forward ladder."""
     if stage not in CARPOOL_PROGRESS_STAGES:
         return False
-    return CARPOOL_PROGRESS_STAGES.index(stage) >= CARPOOL_PROGRESS_STAGES.index(minimum)
+    return CARPOOL_PROGRESS_STAGES.index(stage) >= CARPOOL_PROGRESS_STAGES.index(
+        minimum
+    )
+
 
 def set_carpool_stage(ride, stage: str) -> None:
     """Advance a shared ride to ``stage`` and sync its coarse status; a no-op for private rides."""
@@ -92,6 +94,7 @@ def set_carpool_stage(ride, stage: str) -> None:
         raise ValueError(f"Unknown carpool stage: {stage}")
     ride.carpool_status = stage
     ride.status = CARPOOL_TO_RIDE_STATUS[stage]
+
 
 def sync_carpool_from_status(ride) -> None:
     """Derive the carpool stage from a coarse status (legacy PATCH path)."""

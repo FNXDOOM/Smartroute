@@ -1,12 +1,13 @@
 """Carpool matching rules (who may pool with whom, along which corridor); pure predicates, so they run without the scheduler."""
 
-import math
 import logging
+import math
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-from itertools import combinations, permutations
-from typing import List, Set, Tuple
+from itertools import combinations, pairwise, permutations
+from typing import TypedDict
 
 from sqlalchemy.orm import Session
 
@@ -15,16 +16,21 @@ from models.route_plan import RoutePlan
 from models.vehicle import Vehicle
 from models.virtual_stop import VirtualStop
 from services import route_plan_meta
-from services.stadia_client import matrix, route
 from services.carpool_lifecycle import run_is_open_to_riders
 from services.notifications import create_notification
-from services.routing.shared_route_builder import build_shared_routes, persist_shared_route
-from utils.carpool_status import CARPOOL_CLUSTERED, set_carpool_stage
+from services.routing.shared_route_builder import (
+    build_shared_routes,
+    persist_shared_route,
+)
+from services.stadia_client import matrix, route
 from utils.carpool_policy import (
     MAX_CARPOOL_DETOUR_METERS,
-    MAX_CARPOOL_DETOUR_RATIO, MIN_CARPOOL_PASSENGERS,
-    MAX_CARPOOL_PASSENGERS, MAX_PICKUP_WALK_METERS,
+    MAX_CARPOOL_DETOUR_RATIO,
+    MAX_CARPOOL_PASSENGERS,
+    MAX_PICKUP_WALK_METERS,
+    MIN_CARPOOL_PASSENGERS,
 )
+from utils.carpool_status import CARPOOL_CLUSTERED, set_carpool_stage
 from utils.geo import haversine_meters as _haversine_meters
 from utils.ride_scope import PRESENTATION_DEMO_MODE
 from utils.ride_states import (
@@ -39,18 +45,34 @@ from utils.ride_states import (
 )
 
 logger = logging.getLogger(__name__)
-_matching_batch = ContextVar("road_matching_batch", default=None)
+RoadEdge = tuple[float, float, float, float]
+
+
+class RoadMatchingBatch(TypedDict):
+    edges: dict[RoadEdge, float]
+    failed_edges: set[RoadEdge]
+    matrix_unavailable: bool
+    decisions: dict[tuple, bool]
+    stats: dict[str, int]
+
+
+_matching_batch = ContextVar[RoadMatchingBatch | None](
+    "road_matching_batch", default=None
+)
 
 
 @contextmanager
-def road_matching_batch():
+def road_matching_batch() -> Generator[dict[str, int], None, None]:
     """One tick's directed-distance cache and diagnostics; never shared across DB threads."""
     current = _matching_batch.get()
     if current is not None:
         yield current["stats"]
         return
-    state = {
-        "edges": {}, "failed_edges": set(), "matrix_unavailable": False, "decisions": {},
+    state: RoadMatchingBatch = {
+        "edges": {},
+        "failed_edges": set(),
+        "matrix_unavailable": False,
+        "decisions": {},
         "stats": {"routing_failures": 0, "matrix_attempts": 0, "route_attempts": 0},
     }
     token = _matching_batch.set(state)
@@ -68,7 +90,7 @@ def road_matching_diagnostics():
 def _route_edge(key):
     data = route(*key, costing="auto")
     if not isinstance(data, dict) or not isinstance(data.get("trip"), dict):
-        raise ValueError("Invalid road route")
+        raise TypeError("Invalid road route")
     trip = data["trip"]
     if trip.get("status", 0) != 0 or trip.get("units") != "kilometers":
         raise ValueError("Invalid road route")
@@ -78,12 +100,12 @@ def _route_edge(key):
     return distance
 
 
-def _road_distances(points):
+def _road_distances(points: list[dict[str, float]]) -> list[list[float]]:
     """Matrix first, then at most four concurrent road requests; reuse directed edges."""
-    if _matching_batch.get() is None:
+    state = _matching_batch.get()
+    if state is None:
         with road_matching_batch():
             return _road_distances(points)
-    state = _matching_batch.get()
     cache, stats = state["edges"], state["stats"]
     keys = [[(a["lat"], a["lon"], b["lat"], b["lon"]) for b in points] for a in points]
     for row in keys:
@@ -99,26 +121,35 @@ def _road_distances(points):
                 stats["matrix_attempts"] += 1
                 data = matrix(points, points, costing="auto")
                 if not isinstance(data, dict):
-                    raise ValueError("Invalid matrix response")
+                    raise TypeError("Invalid matrix response")
                 if data.get("units", "kilometers") != "kilometers":
                     raise ValueError("Invalid matrix units")
                 rows = data["sources_to_targets"]
-                if not isinstance(rows, list) or len(rows) != len(points) or any(
-                    not isinstance(row, list) or len(row) != len(points) for row in rows
+                if (
+                    not isinstance(rows, list)
+                    or len(rows) != len(points)
+                    or any(
+                        not isinstance(row, list) or len(row) != len(points)
+                        for row in rows
+                    )
                 ):
                     raise ValueError("Invalid matrix dimensions")
-                parsed = [[float(cell["distance"]) * 1000 for cell in row] for row in rows]
+                parsed = [
+                    [float(cell["distance"]) * 1000 for cell in row] for row in rows
+                ]
                 if any(not math.isfinite(d) or d < 0 for row in parsed for d in row):
                     raise ValueError("Invalid matrix distances")
-                for row_keys, row in zip(keys, parsed):
-                    cache.update(zip(row_keys, row))
+                for row_keys, row in zip(keys, parsed, strict=False):
+                    cache.update(zip(row_keys, row, strict=False))
                 missing = set()
             except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
                 state["matrix_unavailable"] = True
                 if isinstance(exc, RuntimeError) and "not configured" in str(exc):
                     state["failed_edges"].update(missing)
                     raise
-                logger.warning("Carpool matrix unavailable; trying standard road routes")
+                logger.warning(
+                    "Carpool matrix unavailable; trying standard road routes"
+                )
         if missing:
             ordered = sorted(missing)
             stats["route_attempts"] += len(ordered)
@@ -182,12 +213,14 @@ def pickup_corridor_distance_meters(request: RideRequest, other: RideRequest) ->
     return min(request_to_other_route, other_to_request_route)
 
 
-def split_compatible_shared_group(requests: List[RideRequest]) -> List[List[RideRequest]]:
+def split_compatible_shared_group(
+    requests: list[RideRequest],
+) -> list[list[RideRequest]]:
     """HDBSCAN supplies candidates, not a different compatibility policy."""
     return _compatible_groups(requests)
 
 
-def road_detour_compatible(requests: List[RideRequest]) -> bool:
+def road_detour_compatible(requests: list[RideRequest]) -> bool:
     """Require a feasible road itinerary within every rider's detour budget.
 
     Pickups remain individual stops; the pedestrian walking limit is not a
@@ -200,16 +233,19 @@ def road_detour_compatible(requests: List[RideRequest]) -> bool:
         return False
     # Identical trips have zero additional detour regardless of road shape.
     # Dispatch still independently verifies road reachability before assignment.
-    if len({(r.pickup_lat, r.pickup_lng, r.dest_lat, r.dest_lng) for r in requests}) == 1:
+    if (
+        len({(r.pickup_lat, r.pickup_lng, r.dest_lat, r.dest_lng) for r in requests})
+        == 1
+    ):
         return True
-    points = [
-        {"lat": item.pickup_lat, "lon": item.pickup_lng} for item in requests
-    ] + [
+    points = [{"lat": item.pickup_lat, "lon": item.pickup_lng} for item in requests] + [
         {"lat": item.dest_lat, "lon": item.dest_lng} for item in requests
     ]
     try:
         distances = _road_distances(points)
-        if len(distances) != count * 2 or any(len(row) != count * 2 for row in distances):
+        if len(distances) != count * 2 or any(
+            len(row) != count * 2 for row in distances
+        ):
             return False
         direct = [distances[i][count + i] for i in range(count)]
         if any(not math.isfinite(value) or value < 0 for value in direct):
@@ -220,22 +256,31 @@ def road_detour_compatible(requests: List[RideRequest]) -> bool:
             positions = {stop: index for index, stop in enumerate(order)}
             if any(positions[i] >= positions[count + i] for i in range(count)):
                 continue
-            if not all(any(
-                i != j and max(positions[i], positions[j])
-                < min(positions[count + i], positions[count + j])
-                for j in range(count)
-            ) for i in range(count)):
+            if not all(
+                any(
+                    i != j
+                    and max(positions[i], positions[j])
+                    < min(positions[count + i], positions[count + j])
+                    for j in range(count)
+                )
+                for i in range(count)
+            ):
                 continue
             travelled = [0.0]
-            for start, end in zip(order, order[1:]):
+            for start, end in pairwise(order):
                 travelled.append(travelled[-1] + distances[start][end])
             if not math.isfinite(travelled[-1]):
                 continue
-            if not all(any(
-                i != j and travelled[min(positions[count + i], positions[count + j])]
-                - travelled[max(positions[i], positions[j])] > 1.0
-                for j in range(count)
-            ) for i in range(count)):
+            if not all(
+                any(
+                    i != j
+                    and travelled[min(positions[count + i], positions[count + j])]
+                    - travelled[max(positions[i], positions[j])]
+                    > 1.0
+                    for j in range(count)
+                )
+                for i in range(count)
+            ):
                 # Boarding at another rider's exact drop-off is not shared travel.
                 continue
             if all(
@@ -251,28 +296,36 @@ def road_detour_compatible(requests: List[RideRequest]) -> bool:
 
 
 def find_cross_cell_corridor_groups(
-    requests: List[RideRequest],
-) -> Tuple[List[List[RideRequest]], Set[int]]:
+    requests: list[RideRequest],
+) -> tuple[list[list[RideRequest]], set[int]]:
     """Corridor pass over riders H3 left out: H3 is a spatial pre-filter, not a carpool boundary, so nearby cells can still pool."""
     groups = _compatible_groups(requests)
-    qualified_groups = [group for group in groups if len(group) >= MIN_CARPOOL_PASSENGERS]
+    qualified_groups = [
+        group for group in groups if len(group) >= MIN_CARPOOL_PASSENGERS
+    ]
     qualified_ids = {request.id for group in qualified_groups for request in group}
     return qualified_groups, qualified_ids
 
 
 def _compatible_groups(requests):
-    if _matching_batch.get() is None:
+    state = _matching_batch.get()
+    if state is None:
         with road_matching_batch():
             return _compatible_groups(requests)
 
-    decisions = _matching_batch.get()["decisions"]
+    decisions = state["decisions"]
 
     def compatible(group):
         if len(group) > MAX_CARPOOL_PASSENGERS:
             return False
         # Destination separation does not measure detour. A rider can exit early
         # while another continues far along the same road without delaying either.
-        key = tuple(sorted((r.id, r.pickup_lat, r.pickup_lng, r.dest_lat, r.dest_lng) for r in group))
+        key = tuple(
+            sorted(
+                (r.id, r.pickup_lat, r.pickup_lng, r.dest_lat, r.dest_lng)
+                for r in group
+            )
+        )
         if key in decisions:
             return decisions[key]
         try:
@@ -280,7 +333,9 @@ def _compatible_groups(requests):
             return decisions[key]
         except RuntimeError:
             # Keep unrelated good pools; the caller records incomplete evaluation.
-            logger.warning("Carpool road matching unavailable; skipping corridor pool this tick")
+            logger.warning(
+                "Carpool road matching unavailable; skipping corridor pool this tick"
+            )
             return False
 
     groups = []
@@ -366,18 +421,27 @@ def attach_to_existing_run(
         if not vehicle or not vehicle_is_dispatchable(vehicle.status):
             continue
         capacity = min(MAX_CARPOOL_PASSENGERS, max(1, int(vehicle.capacity or 1)))
-        passenger_ids = sorted({
-            passenger_id
-            for waypoint in route_plan.waypoints or []
-            for passenger_id in (waypoint.passenger_ids or [])
-        })
-        if len(passenger_ids) < MIN_CARPOOL_PASSENGERS or len(passenger_ids) >= capacity:
+        passenger_ids = sorted(
+            {
+                passenger_id
+                for waypoint in route_plan.waypoints or []
+                for passenger_id in (waypoint.passenger_ids or [])
+            }
+        )
+        if (
+            len(passenger_ids) < MIN_CARPOOL_PASSENGERS
+            or len(passenger_ids) >= capacity
+        ):
             continue
 
-        active_requests = db.query(RideRequest).filter(
-            RideRequest.id.in_(passenger_ids),
-            RideRequest.status.in_(RIDE_BOUND_STATUSES),
-        ).all()
+        active_requests = (
+            db.query(RideRequest)
+            .filter(
+                RideRequest.id.in_(passenger_ids),
+                RideRequest.status.in_(RIDE_BOUND_STATUSES),
+            )
+            .all()
+        )
         if len(active_requests) != len(passenger_ids):
             # A run that started or has stale ids must not be rewritten.
             continue
@@ -385,7 +449,8 @@ def attach_to_existing_run(
             continue
 
         pickup_waypoints = [
-            waypoint for waypoint in route_plan.waypoints or []
+            waypoint
+            for waypoint in route_plan.waypoints or []
             if waypoint.waypoint_type == "pickup" and waypoint.stop_id is not None
         ]
         if not pickup_waypoints:
@@ -395,7 +460,9 @@ def attach_to_existing_run(
             if not road_detour_compatible([*active_requests, request]):
                 continue
         except RuntimeError:
-            logger.warning("Carpool insertion road matching unavailable; retrying next tick")
+            logger.warning(
+                "Carpool insertion road matching unavailable; retrying next tick"
+            )
             continue
 
         pickup_waypoint = min(
@@ -407,10 +474,20 @@ def attach_to_existing_run(
                 waypoint.lng,
             ),
         )
-        existing_stop = db.query(VirtualStop).filter(VirtualStop.id == pickup_waypoint.stop_id).first()
+        existing_stop = (
+            db.query(VirtualStop)
+            .filter(VirtualStop.id == pickup_waypoint.stop_id)
+            .first()
+        )
         existing_walk_meters = (
-            _haversine_meters(request.pickup_lat, request.pickup_lng, existing_stop.lat, existing_stop.lng)
-            if existing_stop else float("inf")
+            _haversine_meters(
+                request.pickup_lat,
+                request.pickup_lng,
+                existing_stop.lat,
+                existing_stop.lng,
+            )
+            if existing_stop
+            else float("inf")
         )
         new_stop = None
         if existing_stop and existing_walk_meters <= MAX_PICKUP_WALK_METERS:
@@ -419,7 +496,13 @@ def attach_to_existing_run(
         else:
             # On the corridor but not at an existing curb: give it a dedicated stop and let PDP place it.
             new_stop = VirtualStop(
-                cluster_id=(db.query(VirtualStop.cluster_id).order_by(VirtualStop.cluster_id.desc()).first() or (0,))[0] + 1,
+                cluster_id=(
+                    db.query(VirtualStop.cluster_id)
+                    .order_by(VirtualStop.cluster_id.desc())
+                    .first()
+                    or (0,)
+                )[0]
+                + 1,
                 mode=mode,
                 demo_run_id=demo_run_id,
                 h3_index=request.h3_index,
@@ -433,7 +516,11 @@ def attach_to_existing_run(
             stop = new_stop
             walk_meters = 0.0
 
-        active_stop_ids = {active.virtual_stop_id for active in active_requests if active.virtual_stop_id}
+        active_stop_ids = {
+            active.virtual_stop_id
+            for active in active_requests
+            if active.virtual_stop_id
+        }
         active_stop_ids.add(stop.id)
         stops = db.query(VirtualStop).filter(VirtualStop.id.in_(active_stop_ids)).all()
 
@@ -484,11 +571,15 @@ def attach_to_existing_run(
 
         # Claim the source plan atomically, not merely by re-reading it. Two
         # solvers may both have read the last seat before either commits.
-        claimed = db.query(RoutePlan).filter(
-            RoutePlan.id == route_plan.id,
-            RoutePlan.status == ROUTE_SOLVED,
-            RoutePlan.route_metadata["driver_accepted"].as_boolean().is_not(True),
-        ).update({RoutePlan.status: ROUTE_SUPERSEDED}, synchronize_session=False)
+        claimed = (
+            db.query(RoutePlan)
+            .filter(
+                RoutePlan.id == route_plan.id,
+                RoutePlan.status == ROUTE_SOLVED,
+                RoutePlan.route_metadata["driver_accepted"].as_boolean().is_not(True),
+            )
+            .update({RoutePlan.status: ROUTE_SUPERSEDED}, synchronize_session=False)
+        )
         if not claimed:
             request.status = original_status
             request.carpool_status = original_carpool_status

@@ -5,8 +5,6 @@ broke silently. The values are part of the wire contract — clients and the fro
 so they must not change. The fine per-rider carpool ladder lives in utils/carpool_status.py.
 """
 
-from typing import Optional, Tuple
-
 # -- RideRequest.status (coarse) ---------------------------------------------
 RIDE_PENDING = "pending"
 RIDE_CLUSTERED = "clustered"
@@ -17,7 +15,7 @@ RIDE_IN_PROGRESS = "in_progress"
 RIDE_COMPLETED = "completed"
 RIDE_CANCELLED = "cancelled"
 
-RIDE_STATUSES: Tuple[str, ...] = (
+RIDE_STATUSES: tuple[str, ...] = (
     RIDE_PENDING,
     RIDE_CLUSTERED,
     RIDE_ASSIGNED,
@@ -31,7 +29,7 @@ RIDE_STATUSES: Tuple[str, ...] = (
 # A ride that has left the pipeline: never advanced, rewritten or counted as outstanding again.
 RIDE_TERMINAL_STATUSES = frozenset({RIDE_COMPLETED, RIDE_CANCELLED})
 # A ride still in the pipeline (anything not terminal).
-RIDE_IN_PIPELINE_STATUSES: Tuple[str, ...] = tuple(
+RIDE_IN_PIPELINE_STATUSES: tuple[str, ...] = tuple(
     status for status in RIDE_STATUSES if status not in RIDE_TERMINAL_STATUSES
 )
 # Bound to a route and not yet finished — what a detach demotes when an itinerary goes stale.
@@ -39,8 +37,10 @@ RIDE_BOUND_STATUSES = (RIDE_ASSIGNED, RIDE_ARRIVING)
 # A ride the simulator/serving path considers on board a route.
 RIDE_SERVING_STATUSES = (RIDE_ASSIGNED, RIDE_ARRIVING, RIDE_IN_PROGRESS)
 
-def is_terminal_ride(status: Optional[str]) -> bool:
+
+def is_terminal_ride(status: str | None) -> bool:
     return status in RIDE_TERMINAL_STATUSES
+
 
 # -- RoutePlan.status --------------------------------------------------------
 ROUTE_SOLVED = "solved"
@@ -50,8 +50,8 @@ ROUTE_CANCELLED = "cancelled"
 ROUTE_SUPERSEDED = "superseded"
 
 # A co-passenger cancellation leaves a plan needs_reoptimization while other riders are on board, so it stays live; only completed ends the run.
-LIVE_ROUTE_STATUSES: Tuple[str, ...] = (ROUTE_SOLVED, ROUTE_NEEDS_REOPTIMIZATION)
-CLOSABLE_ROUTE_STATUSES: Tuple[str, ...] = (*LIVE_ROUTE_STATUSES, ROUTE_COMPLETED)
+LIVE_ROUTE_STATUSES: tuple[str, ...] = (ROUTE_SOLVED, ROUTE_NEEDS_REOPTIMIZATION)
+CLOSABLE_ROUTE_STATUSES: tuple[str, ...] = (*LIVE_ROUTE_STATUSES, ROUTE_COMPLETED)
 
 # -- Vehicle.status ----------------------------------------------------------
 VEHICLE_IDLE = "idle"
@@ -60,7 +60,10 @@ VEHICLE_EN_ROUTE = "en_route"
 VEHICLE_OFFLINE = "offline"
 
 # A vehicle that may be handed a route.
-DISPATCHABLE_VEHICLE_STATUSES = frozenset({VEHICLE_IDLE, VEHICLE_ACTIVE, VEHICLE_EN_ROUTE})
+DISPATCHABLE_VEHICLE_STATUSES = frozenset(
+    {VEHICLE_IDLE, VEHICLE_ACTIVE, VEHICLE_EN_ROUTE}
+)
 
-def vehicle_is_dispatchable(status: Optional[str]) -> bool:
+
+def vehicle_is_dispatchable(status: str | None) -> bool:
     return status in DISPATCHABLE_VEHICLE_STATUSES

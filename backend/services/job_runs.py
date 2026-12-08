@@ -1,8 +1,8 @@
 """JobRun bookkeeping: one owner for opening a run and recording its failure; job bodies record their own success."""
 
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Dict, Iterator, Optional
 
 from sqlalchemy.orm import Session
 
@@ -14,7 +14,7 @@ SUCCESS_STATUSES = ("success", "succeeded")
 def start(
     db: Session,
     job_name: str,
-    triggered_by_user_id: Optional[int] = None,
+    triggered_by_user_id: int | None = None,
     is_scheduled: bool = True,
 ) -> JobRun:
     """Persist a running job record and return it."""
@@ -34,8 +34,8 @@ def finish(
     db: Session,
     job_run: JobRun,
     status: str,
-    summary: Dict,
-    error_message: Optional[str] = None,
+    summary: dict,
+    error_message: str | None = None,
 ) -> None:
     """Record the outcome of a job run. The caller owns the commit."""
     job_run.status = status
@@ -50,9 +50,9 @@ def running(
     db: Session,
     job_name: str,
     *,
-    triggered_by_user_id: Optional[int] = None,
+    triggered_by_user_id: int | None = None,
     is_scheduled: bool = True,
-) -> Iterator[JobRun]:
+) -> Generator[JobRun, None, None]:
     """Roll back, record the failure and re-raise if the body raises; success recording stays with the body."""
     job_run = start(db, job_name, triggered_by_user_id, is_scheduled)
     try:

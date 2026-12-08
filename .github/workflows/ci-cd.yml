@@ -43,6 +43,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
+      - name: Check backend code quality
+        run: |
+          python -m ruff check backend
+          python -m ruff format backend --check
+          python -m basedpyright --pythonpath "$(command -v python)"
+
       - name: Run pytest
         env:
           # CI-only dummy values; real secrets live in AWS Secrets Manager.
