@@ -817,6 +817,9 @@ def _private_offer(ride: RideRequest) -> RideRequestResponse:
         dest_lng=round(ride.dest_lng, 2),
         pickup_label=f"Pickup near {ride.pickup_lat:.2f}, {ride.pickup_lng:.2f}",
         destination_label=f"Drop-off near {ride.dest_lat:.2f}, {ride.dest_lng:.2f}",
+        ride_option_id=None,
+        ride_option_name=None,
+        ride_option_price=None,
         request_time=ride.request_time,
     )
 
@@ -853,6 +856,7 @@ def list_ride_requests(
     if h3_index:
         query = query.filter(RideRequest.h3_index == h3_index)
 
+    assigned_ids: set[int] = set()
     if current_user.role == "driver":
         ensure_active_driver(current_user)
         roster = (
