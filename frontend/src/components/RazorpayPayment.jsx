@@ -15,9 +15,25 @@ export default function RazorpayPayment({
   className = '',
   disabled = false,
 }) {
-  const [phase, setPhase] = useState('idle')
+  const [phase, setPhase] = useState('checking')
   const [error, setError] = useState('')
   const [pendingCheckout, setPendingCheckout] = useState(null)
+  const rideId = rideRequest?.id
+
+  useEffect(() => {
+    if (phase !== 'checking' || rideId == null) return
+    let current = true
+    paymentsApi.mine(rideId).then((payments) => {
+      if (!current) return
+      const matching = payments.filter(p => p.ride_request_id === rideId)
+      if (matching.some(p => p.status === 'paid')) setPhase('paid')
+      else if (matching.some(p => p.status === 'refunded')) setPhase('refunded')
+      else setPhase('idle')
+    }).catch(() => {
+      if (current) setPhase('unavailable')
+    })
+    return () => { current = false }
+  }, [phase, rideId])
 
   // Cancelled checkout resets to idle so the user can retry cleanly.
   useEffect(() => {
@@ -29,6 +45,10 @@ export default function RazorpayPayment({
   const handlePay = async () => {
     if (rideRequest?.status !== 'completed') return
     setError('')
+    if (phase === 'unavailable') {
+      setPhase('checking')
+      return
+    }
     if (pendingCheckout?.rideId === rideRequest.id) {
       await verifyCheckout(pendingCheckout.response)
       return
@@ -41,6 +61,11 @@ export default function RazorpayPayment({
         ride_option_id: rideOptionId,
       })
     } catch (err) {
+      if (err?.response?.status === 409) {
+        setError(apiErrorMessage(err, 'Check payment status before retrying.'))
+        setPhase('checking')
+        return
+      }
       setError(apiErrorMessage(err, 'Could not start the payment. Please try again.'))
       setPhase('failed')
       return
@@ -100,10 +125,13 @@ export default function RazorpayPayment({
     }
   }
 
-  const busy = phase === 'creating' || phase === 'paying' || phase === 'verifying'
+  const busy = ['checking', 'creating', 'paying', 'verifying'].includes(phase)
 
   const label =
-    phase === 'creating' ? 'Preparing payment…'
+    phase === 'checking' ? 'Checking payment status…'
+    : phase === 'unavailable' ? 'Status unavailable — check again'
+    : phase === 'refunded' ? 'Payment refunded'
+    : phase === 'creating' ? 'Preparing payment…'
     : phase === 'paying' ? 'Complete payment in checkout'
     : phase === 'verifying' ? 'Verifying payment…'
     : phase === 'pending' ? 'Awaiting capture — check status'
@@ -119,7 +147,7 @@ export default function RazorpayPayment({
       <Button
         type="button"
         onClick={handlePay}
-        disabled={disabled || busy || phase === 'paid'}
+        disabled={disabled || busy || phase === 'paid' || phase === 'refunded'}
         size="lg"
         className={cn(
           'h-[52px] w-full text-[16px] uber-cta primary-action',
@@ -133,7 +161,7 @@ export default function RazorpayPayment({
         {(phase === 'failed' || phase === 'cancelled' || phase === 'idle') && <CreditCard className="h-4 w-4" />}
         {label}
       </Button>
-      {error && (
+      {error && phase !== 'paid' && phase !== 'refunded' && (
         <p
           role="alert"
           className="flex items-start gap-2 rounded-lg border border-[#D93025]/25 bg-[#D93025]/10 px-3 py-2 text-[13px] text-[#D93025]"

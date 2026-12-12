@@ -64,6 +64,7 @@ from utils.ride_scope import (
 from utils.ride_states import (
     DISPATCHABLE_VEHICLE_STATUSES,
     LIVE_ROUTE_STATUSES,
+    PRIVATE_ACTIVE_STATUSES,
     RIDE_ARRIVING,
     RIDE_ASSIGNED,
     RIDE_CLUSTERED,
@@ -243,7 +244,12 @@ def unassigned_clustered_rides_query(db: Session, mode: str, demo_run_id: str | 
 
 def available_vehicles_query(query):
     """Presence/ownership are scoped by the caller; a live reservation always wins."""
+    private_assignments = select(RideRequest.assigned_vehicle_id).where(
+        RideRequest.assigned_vehicle_id.isnot(None),
+        RideRequest.status.in_(PRIVATE_ACTIVE_STATUSES),
+    )
     return query.filter(
+        ~Vehicle.id.in_(private_assignments),
         Vehicle.assigned_route_id.is_(None),
         Vehicle.status.in_(DISPATCHABLE_VEHICLE_STATUSES),
     )
@@ -885,6 +891,7 @@ def run_auto_dispatch_pipeline(
                 {
                     "clusters_formed": cluster_res.get("clusters_formed", 0),
                     "routes_optimized": 0,
+                    "assigned_rides": 0,
                     "idle_vehicles": len(idle_vehicles),
                     "message": "No idle vehicles available for dispatch",
                     **matching_info,
@@ -895,6 +902,7 @@ def run_auto_dispatch_pipeline(
                 "job_run_id": job_run.id,
                 "clusters_formed": cluster_res.get("clusters_formed", 0),
                 "routes_optimized": 0,
+                "assigned_rides": 0,
                 "idle_vehicles": len(idle_vehicles),
                 **matching_info,
             }

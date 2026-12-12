@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from config import APP_ENV
@@ -59,9 +60,11 @@ from utils.ride_scope import (
 )
 from utils.ride_states import (
     LIVE_ROUTE_STATUSES,
+    PRIVATE_ACTIVE_STATUSES,
     RIDE_ARRIVING,
     RIDE_ASSIGNED,
     RIDE_CANCELLED,
+    RIDE_CLUSTERED,
     RIDE_COMPLETED,
     RIDE_IN_PROGRESS,
     RIDE_PENDING,
@@ -71,6 +74,7 @@ from utils.ride_states import (
     ROUTE_SOLVED,
     VEHICLE_ACTIVE,
     VEHICLE_IDLE,
+    VEHICLE_OFFLINE,
     is_terminal_ride,
 )
 
@@ -799,6 +803,24 @@ def _finalize_carpool_route_if_complete(db: Session, ride: RideRequest) -> None:
                     vehicle.status = VEHICLE_IDLE
 
 
+def _private_offer(ride: RideRequest) -> RideRequestResponse:
+    """Show approximate areas until the accepting vehicle owns the booking."""
+    return RideRequestResponse(
+        id=ride.id,
+        user_id=None,
+        status=ride.status,
+        mode=ride.mode,
+        is_shared=False,
+        pickup_lat=round(ride.pickup_lat, 2),
+        pickup_lng=round(ride.pickup_lng, 2),
+        dest_lat=round(ride.dest_lat, 2),
+        dest_lng=round(ride.dest_lng, 2),
+        pickup_label=f"Pickup near {ride.pickup_lat:.2f}, {ride.pickup_lng:.2f}",
+        destination_label=f"Drop-off near {ride.dest_lat:.2f}, {ride.dest_lng:.2f}",
+        request_time=ride.request_time,
+    )
+
+
 @router.get("/", response_model=list[RideRequestResponse])
 def list_ride_requests(
     ride_status: str | None = Query(
@@ -811,8 +833,9 @@ def list_ride_requests(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_driver_user),
+    include_offers: bool = False,
 ):
-    """List rides. Shared bookings are visible to drivers only on their reserved routes."""
+    """Drivers see their assignments, plus approximate private offers when requested."""
     try:
         mode = validate_ride_mode(mode)
         query = apply_ride_scope(db.query(RideRequest), mode, demo_run_id)
@@ -831,6 +854,7 @@ def list_ride_requests(
         query = query.filter(RideRequest.h3_index == h3_index)
 
     if current_user.role == "driver":
+        ensure_active_driver(current_user)
         roster = (
             db.query(RouteWaypointRecord.passenger_ids)
             .join(
@@ -848,17 +872,76 @@ def list_ride_requests(
         if mode == PRESENTATION_DEMO_MODE:
             roster = roster.filter(RoutePlan.demo_run_id == demo_run_id)
         assigned_ids = {ride_id for (ids,) in roster for ride_id in ids or []}
-        query = query.filter(
-            RideRequest.is_shared.is_(False) | RideRequest.id.in_(assigned_ids)
+        fleet = db.query(Vehicle.id).filter(
+            Vehicle.driver_user_id == current_user.id, Vehicle.mode == mode
+        )
+        owned = RideRequest.id.in_(assigned_ids) | (
+            RideRequest.is_shared.is_(False)
+            & RideRequest.assigned_vehicle_id.in_(fleet)
+        )
+        visible = owned
+        if (
+            include_offers
+            and mode == LIVE_MODE
+            and not h3_index
+            and fleet.filter(
+                Vehicle.status != VEHICLE_OFFLINE, Vehicle.assigned_route_id.is_(None)
+            ).first()
+        ):
+            visible = owned | (
+                RideRequest.is_shared.is_(False)
+                & RideRequest.assigned_vehicle_id.is_(None)
+                & RideRequest.status.in_((RIDE_PENDING, RIDE_CLUSTERED))
+            )
+        # Keep assignments ahead of offers and history, even on a busy board.
+        query = query.filter(visible).order_by(
+            case(
+                (RideRequest.status.in_(PRIVATE_ACTIVE_STATUSES), 0),
+                (RideRequest.status.in_((RIDE_PENDING, RIDE_CLUSTERED)), 1),
+                else_=2,
+            )
         )
 
     rides = (
-        query.order_by(RideRequest.request_time.desc())
+        query.order_by(RideRequest.request_time.desc(), RideRequest.id.desc())
         .offset(offset)
         .limit(limit)
         .all()
     )
+    if current_user.role == "driver":
+        return [
+            _private_offer(ride)
+            if not ride.is_shared
+            and not ride.assigned_vehicle_id
+            and ride.id not in assigned_ids
+            else ride
+            for ride in rides
+        ]
     return rides
+
+
+def _release_private_vehicle(db: Session, ride: RideRequest) -> None:
+    if ride.is_shared or not ride.assigned_vehicle_id:
+        return
+    vehicle = (
+        db.query(Vehicle)
+        .filter(Vehicle.id == ride.assigned_vehicle_id)
+        .with_for_update()
+        .first()
+    )
+    if not vehicle or vehicle.assigned_route_id or vehicle.status == VEHICLE_OFFLINE:
+        return
+    other = (
+        db.query(RideRequest.id)
+        .filter(
+            RideRequest.assigned_vehicle_id == vehicle.id,
+            RideRequest.id != ride.id,
+            RideRequest.status.in_(PRIVATE_ACTIVE_STATUSES),
+        )
+        .first()
+    )
+    if not other:
+        vehicle.status = VEHICLE_IDLE
 
 
 @router.patch("/{ride_id}/status", response_model=RideRequestResponse)
@@ -890,21 +973,34 @@ def update_ride_request_status(
 
     if current_user.role == "driver":
         ensure_active_driver(current_user)
-        # A driver only advances rides carried by their own vehicle, as the carpool endpoints do; an unrouted ride has no serving driver to compare against, so manual dispatch stays editable.
+        # The only driver action on an unassigned ride is an explicit private claim.
         serving_vehicle = _vehicle_serving_ride(db, ride)
-        if serving_vehicle and serving_vehicle.driver_user_id != current_user.id:
+        claim = (
+            not ride.is_shared
+            and status_update.status == RIDE_ASSIGNED
+            and ride.status in (RIDE_PENDING, RIDE_CLUSTERED)
+            and not ride.assigned_vehicle_id
+        )
+        if (serving_vehicle is None and not claim) or (
+            serving_vehicle and serving_vehicle.driver_user_id != current_user.id
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the driver assigned to this ride can update its status",
             )
-        if not ride.is_shared and status_update.status == RIDE_ASSIGNED:
+        if claim:
             query = db.query(Vehicle).filter(
                 Vehicle.driver_user_id == current_user.id, Vehicle.mode == ride.mode
             )
             if status_update.vehicle_id:
                 query = query.filter(Vehicle.id == status_update.vehicle_id)
             vehicle = query.with_for_update().first()
-            if not vehicle or (serving_vehicle and vehicle.id != serving_vehicle.id):
+            if (
+                not vehicle
+                or vehicle.status == VEHICLE_OFFLINE
+                or vehicle.assigned_route_id
+                or (serving_vehicle and vehicle.id != serving_vehicle.id)
+            ):
                 raise HTTPException(
                     status_code=409, detail="Select the vehicle assigned to this ride"
                 )
@@ -913,14 +1009,7 @@ def update_ride_request_status(
                 .filter(
                     RideRequest.assigned_vehicle_id == vehicle.id,
                     RideRequest.id != ride.id,
-                    RideRequest.status.in_(
-                        [
-                            RIDE_ASSIGNED,
-                            RIDE_ARRIVING,
-                            RIDE_READY_FOR_PICKUP,
-                            RIDE_IN_PROGRESS,
-                        ]
-                    ),
+                    RideRequest.status.in_(PRIVATE_ACTIVE_STATUSES),
                 )
                 .first()
             )
@@ -969,7 +1058,7 @@ def update_ride_request_status(
     if current_user.role == "driver" and ride.mode == LIVE_MODE and not ride.is_shared:
         allowed = {
             RIDE_PENDING: {RIDE_ASSIGNED, RIDE_CANCELLED},
-            "clustered": {RIDE_ASSIGNED, RIDE_CANCELLED},
+            RIDE_CLUSTERED: {RIDE_ASSIGNED, RIDE_CANCELLED},
             RIDE_ASSIGNED: {RIDE_ARRIVING, RIDE_CANCELLED},
             RIDE_ARRIVING: {RIDE_READY_FOR_PICKUP, RIDE_IN_PROGRESS, RIDE_CANCELLED},
             RIDE_READY_FOR_PICKUP: {RIDE_IN_PROGRESS, RIDE_CANCELLED},
@@ -1042,16 +1131,8 @@ def update_ride_request_status(
     sync_carpool_from_status(ride)
     if status_update.status == RIDE_COMPLETED:
         _finalize_carpool_route_if_complete(db, ride)
-    if (
-        not ride.is_shared
-        and status_update.status in {RIDE_COMPLETED, RIDE_CANCELLED}
-        and ride.assigned_vehicle_id
-    ):
-        vehicle = (
-            db.query(Vehicle).filter(Vehicle.id == ride.assigned_vehicle_id).first()
-        )
-        if vehicle and not vehicle.assigned_route_id:
-            vehicle.status = VEHICLE_IDLE
+    if status_update.status in {RIDE_COMPLETED, RIDE_CANCELLED}:
+        _release_private_vehicle(db, ride)
     if (
         current_user.role in ("admin", "driver")
         and status_update.status
@@ -1114,8 +1195,13 @@ def cancel_ride_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Cancel / delete a pending or clustered ride request"""
-    ride = db.query(RideRequest).filter(RideRequest.id == ride_id).first()
+    """Cancel an unstarted ride, serializing with driver acceptance."""
+    ride = (
+        db.query(RideRequest)
+        .filter(RideRequest.id == ride_id)
+        .with_for_update()
+        .first()
+    )
     if not ride:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1134,7 +1220,10 @@ def cancel_ride_request(
             detail=f"Cannot cancel a ride that is already {ride.status}",
         )
 
+    if ride.status == RIDE_CANCELLED:
+        return {"message": f"Ride request #{ride_id} has been cancelled successfully"}
     cancel_ride(db, ride)
+    _release_private_vehicle(db, ride)
     create_notification(
         db,
         user_id=ride.user_id,

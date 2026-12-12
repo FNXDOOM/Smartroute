@@ -10,17 +10,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import httpx
+import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, MetaData, Table, Column, Integer, Float, String, DateTime, JSON
+from sqlalchemy import (
+    JSON,
+    Column,
+    DateTime,
+    Float,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    create_engine,
+)
 from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from models.payment import Payment  # noqa: E402
-from models.ride_request import RideRequest  # noqa: E402
-from models.user import User  # noqa: E402
+from models.payment import Payment
+from models.ride_request import RideRequest
+from models.user import User
 
 TEST_KEY_ID = "rzp_test_dummykeyid"
 TEST_KEY_SECRET = "testsecret_dummy_never_real"
@@ -111,6 +121,7 @@ test_engine = create_engine("sqlite:///:memory:")
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
 _build_lite_schema().create_all(bind=test_engine)
 
+from routers import payments as payments_router  # noqa: E402
 from schemas.payment import PaymentCreate, PaymentVerifyRequest  # noqa: E402
 from services import razorpay_service  # noqa: E402
 from services.razorpay_service import (  # noqa: E402
@@ -120,8 +131,6 @@ from services.razorpay_service import (  # noqa: E402
     verify_payment_signature,
     verify_webhook_signature,
 )
-from routers import payments as payments_router  # noqa: E402
-
 
 # --- Fixtures ---
 
@@ -530,7 +539,7 @@ def test_bad_signature_keeps_original_checkout_resumable(db, user, ride, fake_cl
 
 def test_bad_signature_can_be_followed_by_valid_verification(db, user, ride, fake_client, set_secrets):
     payment = _make_payment(db, user, ride)
-    payload = dict(razorpay_order_id="order_payment-1", razorpay_payment_id="pay_retry")
+    payload = {"razorpay_order_id": "order_payment-1", "razorpay_payment_id": "pay_retry"}
     with pytest.raises(HTTPException):
         payments_router.verify_payment(
             PaymentVerifyRequest(**payload, razorpay_signature="00" * 32), db, user
@@ -843,6 +852,30 @@ def test_webhook_unknown_order_acknowledged(db, user, set_webhook_secret):
     body, sig = _signed_body(_captured_payload(order_id="order_does_not_exist"))
     resp = _run_webhook(db, sig, json.loads(body))
     assert resp.received is True
+
+
+@pytest.mark.parametrize("refund_only", [True, False])
+def test_refund_before_capture_stays_refunded(db, user, ride, set_webhook_secret, fake_client, refund_only):
+    payment = _make_payment(db, user, ride)
+    refund = _captured_payload(event="refund.processed")
+    refund["payload"]["refund"] = {"entity": {"payment_id": "pay_w1", "amount": payment.amount}}
+    if refund_only:
+        del refund["payload"]["payment"]
+    for payload in (refund, _captured_payload()):
+        _, sig = _signed_body(payload)
+        assert _run_webhook(db, sig, payload).received
+    db.refresh(payment)
+    assert payment.status == "refunded"
+
+
+def test_payment_history_can_find_an_old_ride(db, user, other_user, ride):
+    first = _make_payment(db, user, ride, status="paid")
+    for i in range(50):
+        _make_payment(db, user, None, order_id=f"order_{i}", status="failed")
+    assert len(payments_router.list_my_payments(db, user)) == 51
+    history = payments_router.list_my_payments(db, user, ride_request_id=ride.id)
+    assert history == [first]
+    assert payments_router.list_my_payments(db, other_user, ride_request_id=ride.id) == []
 
 
 def test_webhook_never_downgrades_paid_payment(db, user, ride, set_webhook_secret):

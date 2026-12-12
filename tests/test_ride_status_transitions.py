@@ -14,7 +14,12 @@ from database import SessionLocal
 from models.ride_request import RideRequest
 from models.user import User
 from models.vehicle import Vehicle
-from routers.rides import get_ride_vehicle, update_ride_request_status
+from routers.rides import (
+    cancel_ride_request,
+    get_ride_vehicle,
+    list_ride_requests,
+    update_ride_request_status,
+)
 from schemas.ride_request import RideRequestStatusUpdate
 from utils.ride_states import (
     RIDE_ASSIGNED,
@@ -125,7 +130,7 @@ def test_forward_moves_and_manual_dispatch_still_work():
         private = _ride(db, admin, RIDE_PENDING)
         with pytest.raises(HTTPException) as refused:
             _patch(db, private, driver, RIDE_COMPLETED)
-        assert refused.value.status_code == 409
+        assert refused.value.status_code == 403
         db.refresh(private)
         assert private.status == RIDE_PENDING
     finally:
@@ -161,6 +166,39 @@ def test_driver_acceptance_binds_vehicle_and_only_driver_advances_ride():
     finally:
         _cleanup(db, [rider.id])
         db.delete(vehicle)
+        db.commit()
+        db.close()
+
+
+def test_private_board_keeps_current_trip_and_releases_car_on_passenger_cancel():
+    db = SessionLocal()
+    rider = _user(db, "board-rider@example.com")
+    driver = _user(db, DRIVER_EMAIL, role="driver")
+    car = Vehicle(license_plate="BOARD-01", capacity=4, mode="live",
+                  status="idle", driver_user_id=driver.id)
+    db.add(car)
+    db.commit()
+    try:
+        trip = _ride(db, rider, RIDE_PENDING)
+        def board():
+            return list_ride_requests(None, "live", None, None, 1, 0, db, driver, include_offers=True)
+        offer = board()[0]
+        assert offer.id == trip.id and offer.user_id is None
+        assert offer.pickup_lat != trip.pickup_lat
+        update_ride_request_status(trip.id, RideRequestStatusUpdate(status="assigned", vehicle_id=car.id), db, driver)
+        with pytest.raises(HTTPException) as skipped:
+            _patch(db, trip, driver, "in_progress")
+        assert skipped.value.status_code == 409
+        for state in ("arriving", "ready_for_pickup"):
+            _patch(db, trip, driver, state)
+        _ride(db, rider, RIDE_PENDING)
+        assert board()[0].id == trip.id
+        cancel_ride_request(trip.id, db, rider)
+        db.refresh(car)
+        assert car.status == "idle"
+    finally:
+        _cleanup(db, [rider.id])
+        db.delete(car)
         db.commit()
         db.close()
 

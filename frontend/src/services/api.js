@@ -196,7 +196,7 @@ export const paymentsApi = {
     razorpay_payment_id: razorpayResponse.razorpay_payment_id,
     razorpay_signature: razorpayResponse.razorpay_signature,
   })).data,
-  mine: async () => (await client.get('/payments/mine')).data,
+  mine: async (rideId) => (await client.get('/payments/mine', { params: { ride_request_id: rideId } })).data,
 };
 
 // Jobs

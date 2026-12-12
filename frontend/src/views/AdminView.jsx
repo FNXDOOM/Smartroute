@@ -263,7 +263,7 @@ function OverviewPanel({ user, setView, toast }) {
 }
 
 // Rides
-const RIDE_FILTERS = ['', 'pending', 'clustered', 'assigned', 'in_progress', 'completed', 'cancelled']
+const RIDE_FILTERS = ['', 'pending', 'clustered', 'assigned', 'arriving', 'ready_for_pickup', 'in_progress', 'completed', 'cancelled']
 const NEXT_STATUS = { pending: 'clustered', clustered: 'assigned', assigned: 'in_progress', in_progress: 'completed' }
 const NEXT_LABEL = { pending: 'Group', clustered: 'Assign', assigned: 'Start trip', in_progress: 'Complete' }
 
@@ -360,12 +360,12 @@ function RidesPanel({ setView, toast }) {
                   {r.destination_label || 'Destination'}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {NEXT_STATUS[r.status] && (
+                  {!r.is_shared && NEXT_STATUS[r.status] && (
                     <Button size="sm" variant="secondary" className="h-7 text-xs" onClick={() => updateStatus(r.id, NEXT_STATUS[r.status])}>
                       {NEXT_LABEL[r.status]} <ChevronRight className="h-3.5 w-3.5" />
                     </Button>
                   )}
-                  {!['completed', 'cancelled'].includes(r.status) && (
+                  {!['in_progress', 'completed', 'cancelled'].includes(r.status) && (
                     <Button size="sm" variant="ghost" className="h-7 text-xs text-destructive hover:text-destructive" onClick={() => updateStatus(r.id, 'cancelled')}>
                       <Ban className="h-3.5 w-3.5" /> Cancel
                     </Button>

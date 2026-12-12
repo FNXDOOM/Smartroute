@@ -34,6 +34,12 @@ RIDE_IN_PIPELINE_STATUSES: tuple[str, ...] = tuple(
 )
 # Bound to a route and not yet finished — what a detach demotes when an itinerary goes stale.
 RIDE_BOUND_STATUSES = (RIDE_ASSIGNED, RIDE_ARRIVING)
+PRIVATE_ACTIVE_STATUSES = (
+    RIDE_ASSIGNED,
+    RIDE_ARRIVING,
+    RIDE_READY_FOR_PICKUP,
+    RIDE_IN_PROGRESS,
+)
 # A ride the simulator/serving path considers on board a route.
 RIDE_SERVING_STATUSES = (RIDE_ASSIGNED, RIDE_ARRIVING, RIDE_IN_PROGRESS)
 

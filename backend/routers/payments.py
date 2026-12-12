@@ -219,13 +219,18 @@ def create_payment_order(
     if ride_id is not None:
         existing_paid = (
             db.query(Payment)
-            .filter(Payment.ride_request_id == ride_id, Payment.status == "paid")
+            .filter(
+                Payment.ride_request_id == ride_id,
+                Payment.status.in_(("paid", "refunded")),
+            )
             .first()
         )
         if existing_paid:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This ride has already been paid",
+                detail="This ride has already been paid"
+                if existing_paid.status == "paid"
+                else "This ride was refunded. Contact support before paying again.",
             )
 
         # Resume the rider's latest unpaid payment for this ride rather than opening a second Razorpay order: an earlier attempt may already have charged them.
@@ -552,6 +557,37 @@ async def razorpay_webhook(
     payment_entity = (entity_payload.get("payment") or {}).get("entity") or {}
     razorpay_order_id = payment_entity.get("order_id")
     razorpay_payment_id = payment_entity.get("id")
+    refund = (entity_payload.get("refund") or {}).get("entity") or {}
+    if event == "refund.processed":
+        refund_payment_id = refund.get("payment_id")
+        if (
+            refund_payment_id
+            and razorpay_payment_id
+            and refund_payment_id != razorpay_payment_id
+        ):
+            raise HTTPException(status_code=400, detail="Refund payment mismatch")
+        razorpay_payment_id = refund_payment_id or razorpay_payment_id
+        if not razorpay_order_id and razorpay_payment_id:
+            # Refund-only events can precede both checkout verification and capture.
+            known = (
+                db.query(Payment)
+                .filter(Payment.razorpay_payment_id == razorpay_payment_id)
+                .first()
+            )
+            if known:
+                razorpay_order_id = known.razorpay_order_id
+            else:
+                try:
+                    payment_entity = _require_razorpay_configured().fetch_payment(
+                        razorpay_payment_id
+                    )
+                except RazorpayError as exc:
+                    raise HTTPException(
+                        status_code=502, detail="Could not resolve refund order"
+                    ) from exc
+                razorpay_order_id = payment_entity.get("order_id")
+        if not razorpay_order_id:
+            raise HTTPException(status_code=400, detail="Missing refund order")
 
     logger.info(
         "Razorpay webhook received: event=%s order_id=%s",
@@ -598,10 +634,19 @@ async def razorpay_webhook(
             if payment.ride_request_id:
                 _fire_payment_notification(db, payment, "failed")
     elif event == "refund.processed":
-        if payment.status == "paid":
-            payment.status = "refunded"
-            payment.razorpay_metadata = {"webhook": {"event": event}}
-            db.commit()
+        if (
+            payment.razorpay_payment_id
+            and razorpay_payment_id != payment.razorpay_payment_id
+        ):
+            return WebhookResponse(received=True)
+        refunded = payment_entity.get("amount_refunded", refund.get("amount"))
+        if refunded is not None and int(refunded) < payment.amount:
+            # A partial refund does not reverse the whole fare.
+            return WebhookResponse(received=True)
+        payment.status = "refunded"
+        payment.razorpay_payment_id = razorpay_payment_id or payment.razorpay_payment_id
+        payment.razorpay_metadata = {"webhook": {"event": event}}
+        db.commit()
     else:
         # Unknown event types are acknowledged but not acted upon.
         logger.info("Unhandled webhook event: %s", event)
@@ -613,15 +658,13 @@ async def razorpay_webhook(
 def list_my_payments(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    ride_request_id: int | None = None,
 ):
-    """List the authenticated user's payments (no secrets in payloads)."""
-    return (
-        db.query(Payment)
-        .filter(Payment.user_id == current_user.id)
-        .order_by(Payment.created_at.desc())
-        .limit(50)
-        .all()
-    )
+    """Return the rider's complete history or only the requested fare."""
+    query = db.query(Payment).filter(Payment.user_id == current_user.id)
+    if ride_request_id is not None:
+        query = query.filter(Payment.ride_request_id == ride_request_id)
+    return query.order_by(Payment.created_at.desc(), Payment.id.desc()).all()
 
 
 @router.get("/{payment_id}", response_model=PaymentResponse)

@@ -40,7 +40,7 @@ class RideRequestStatusUpdate(BaseModel):
 
 class RideRequestResponse(RideRequestBase):
     id: int
-    user_id: int
+    user_id: int | None  # Hidden on unclaimed driver offers.
     status: str
     mode: str = "live"
     demo_run_id: str | None = None

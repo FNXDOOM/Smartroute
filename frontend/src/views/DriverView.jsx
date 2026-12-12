@@ -100,15 +100,16 @@ export default function DriverView({ user, view, setView, toast }) {
   const simFiredRef = useRef(new Set())
   const simPathRef = useRef(null)
   const knownPendingRef = useRef(new Set())
+  const declinedOffers = useRef(new Set())
   const knownRideStatusRef = useRef(new Map())
   const pollInitRef = useRef(false)
 
   const loadData = useCallback(async () => {
     try {
       // Load all rides; driver needs incoming and active.
-      const [r, ro] = await Promise.all([ridesApi.getAll({ limit: 50 }), routeApi.history(10)])
+      const [r, ro] = await Promise.all([ridesApi.getAll({ limit: 50, include_offers: true }), routeApi.history(10)])
       const v = await vehiclesApi.list()
-      const list = Array.isArray(r) ? r : []
+      const list = visibleBoard(r, declinedOffers.current)
       setVehicles(Array.isArray(v)?v:[])
       setRides(list)
       setRoutes(ro?.routes || [])
@@ -123,8 +124,8 @@ export default function DriverView({ user, view, setView, toast }) {
 // Poll rides so new requests appear in Incoming.
   const refreshRides = useCallback(async () => {
     try {
-      const r = await ridesApi.getAll({ limit: 50 })
-      const list = Array.isArray(r) ? r : []
+      const r = await ridesApi.getAll({ limit: 50, include_offers: true })
+      const list = visibleBoard(r, declinedOffers.current)
       if (!pollInitRef.current) {
         knownPendingRef.current = new Set(list.filter((x) => !x.is_shared && ['pending', 'clustered'].includes(x.status)).map((x) => x.id))
         pollInitRef.current = true
@@ -260,19 +261,17 @@ export default function DriverView({ user, view, setView, toast }) {
 // Accept ride: activate vehicle, notify passenger.
   const acceptRide = async (rideId) => {
     try {
-      await ridesApi.updateStatus(rideId, 'assigned', myVehicle?.id)
+      const assigned = await ridesApi.updateStatus(rideId, 'assigned', myVehicle?.id)
       setMyVehicle((prev) => (prev ? { ...prev, status: 'active' } : prev))
-      setRides((prev) => prev.map((r) => (r.id === rideId ? { ...r, status: 'assigned' } : r)))
+      setRides((prev) => prev.map((r) => (r.id === rideId ? assigned : r)))
       toast('success', `Ride #${rideId} accepted`, myVehicle ? `Passenger notified · ${myVehicle.license_plate} is on the way` : 'Passenger notified')
     } catch(e) { toast('error','Could not accept', apiErrorMessage(e, '')) }
   }
 
-  const declineRide = async (rideId) => {
-    try {
-      await ridesApi.updateStatus(rideId, 'cancelled')
-      setRides((prev) => prev.map((r) => (r.id === rideId ? { ...r, status: 'cancelled' } : r)))
-      toast('info', `Ride #${rideId} declined`, 'The passenger was notified')
-    } catch(e) { toast('error','Could not decline', apiErrorMessage(e, '')) }
+  const declineRide = (rideId) => {
+    declinedOffers.current.add(rideId)
+    setRides(prev => prev.filter(r => r.id !== rideId))
+    toast('info', `Ride #${rideId} declined`, 'Other drivers can still accept it.')
   }
 
 // Drive simulation for previewed, active, or full route at 60fps.
@@ -581,7 +580,7 @@ export default function DriverView({ user, view, setView, toast }) {
   const normalRides = rides.filter((r) => r.is_shared === false)
   const carpoolOffer = currentDriverRoute?.route_metadata?.carpool_run ? currentDriverRoute : null
   const incoming = normalRides.filter((r) => ['pending', 'clustered'].includes(r.status))
-  const activeTrips = normalRides.filter((r) => ['assigned', 'arriving', 'in_progress'].includes(r.status))
+  const activeTrips = normalRides.filter((r) => DRIVER_NEXT[r.status])
   const usingDemoManifest = rides.length === 0
   // Pooled thresholds for boardings and drops.
   const demoDropAt = { 1: 1.01, 2: 9 / 11, 3: 10 / 11 }
@@ -829,9 +828,9 @@ export default function DriverView({ user, view, setView, toast }) {
                           <Icon className="h-3.5 w-3.5" /> {label}
                         </Button>
                       ))}
-                      <Button size="sm" variant="ghost" className="h-8 gap-1 text-destructive hover:text-destructive" onClick={() => updateRideStatus(ride.id, 'cancelled')}>
+                      {ride.status !== 'in_progress' && <Button size="sm" variant="ghost" className="h-8 gap-1 text-destructive hover:text-destructive" onClick={() => updateRideStatus(ride.id, 'cancelled')}>
                         <X className="h-3.5 w-3.5" /> Cancel
-                      </Button>
+                      </Button>}
                     </div>
                   )}
                   {usingDemoManifest && (
@@ -1416,10 +1415,18 @@ function RouteMetric({ label, value }) {
   return <div className="rounded-lg bg-muted/60 p-3"><p className="text-[10px] font-semibold text-muted-foreground">{label}</p><p className="mt-1 text-sm font-bold">{value}</p></div>
 }
 
+function visibleBoard(rows, declined) {
+  return Array.isArray(rows) ? rows.filter(ride =>
+    !declined.has(ride.id) || !['pending', 'clustered'].includes(ride.status)
+  ) : []
+}
+
 // Stage buttons advance trip, notify passenger.
 const DRIVER_NEXT = {
   assigned: [
     { status: 'arriving', label: 'Arrived at pickup', variant: 'secondary', Icon: MapPin },
+  ],
+  ready_for_pickup: [
     { status: 'in_progress', label: 'Start trip', variant: 'default', Icon: Play },
   ],
   arriving: [

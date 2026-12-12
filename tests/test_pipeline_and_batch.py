@@ -3,13 +3,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from database import SessionLocal
+from database import SessionLocal, create_db_tables
+from models.ride_request import RideRequest
 from models.user import User
 from models.vehicle import Vehicle
-from models.ride_request import RideRequest
 from services.background_jobs import run_auto_dispatch_pipeline
 
 
@@ -41,7 +42,7 @@ def test_periodic_job_survives_a_raising_runner(caplog):
     with caplog.at_level(logging.ERROR):
         asyncio.run(scenario())
 
-    assert len(calls) >= 3, "schedule stopped after the first failure, ran %d time(s)" % len(calls)
+    assert len(calls) >= 3, f"schedule stopped after the first failure, ran {len(calls)} time(s)"
     assert "simulated_job" in caplog.text, "the failure was not logged"
 
 
@@ -104,7 +105,11 @@ def test_auto_dispatch_pipeline_groups_and_assigns_rides(mock_road_matrix, monke
 
         monkeypatch.setattr(vrp_solver, "build_stadia_distance_matrix", lambda points: None)
         monkeypatch.setattr(vrp_solver, "build_road_graph", lambda *args, **kwargs: None)
-    db = SessionLocal()
+    # Dispatch scans the entire live fleet. A private request left by another
+    # test can legitimately take this scenario's only vehicle before the pool.
+    engine = create_engine("sqlite:///:memory:")
+    create_db_tables(engine)
+    db = SessionLocal(bind=engine)
     try:
         user = db.query(User).filter(User.email == "pipeline_tester@example.com").first()
         if not user:
@@ -214,6 +219,7 @@ def test_auto_dispatch_pipeline_groups_and_assigns_rides(mock_road_matrix, monke
 
     finally:
         db.close()
+        engine.dispose()
 
 
 def test_batch_rejects_rides_outside_the_service_area():
